@@ -4,14 +4,14 @@
 
 ## Purpose and scope
 
-The driver opens the configured serial, TCP client/server, or UDP transport; exchanges and decodes ANPP packets; publishes ROS messages; accepts services for packet configuration, one-shot packet requests, NTRIP and installation alignment; and writes ANPP/RTCM session logs. NTRIP means Networked Transport of RTCM via Internet Protocol; RTCM is the correction-data format. The driver passes correction bytes to the device using ANPP packet 55.
+The driver opens the configured serial, TCP client/server, or UDP transport; exchanges and decodes ANPP packets; publishes ROS messages; accepts services for packet configuration, one-shot packet requests, and NTRIP; and writes ANPP/RTCM session logs. NTRIP means Networked Transport of RTCM via Internet Protocol; RTCM is the correction-data format. The driver passes correction bytes to the device using ANPP packet 55.
 
 **Implemented capabilities**
 
 - Serial, TCP client, TCP server and UDP transport selection through supplied launch profiles.
 - ROS decoding/publication for supported ANPP packet IDs; unsupported IDs are not translated into ROS messages.
 - Device packet period/timer configuration and one-time packet requests.
-- Built-in NTRIP client control and installation-alignment service.
+- Built-in NTRIP client control.
 - ANPP and RTCM logging, with bounded device-information handshake timeout.
 
 **Non-goals / boundaries**
@@ -31,7 +31,7 @@ The launch profile names the node `adnav_node` (the C++ node's own default name 
 
 | Interface | Type | QoS / details |
 |---|---|---|
-| `/adnav_node/imu` | `sensor_msgs/msg/Imu` | Keep-last depth 10; device orientation/angular-rate values where decoded, converted to ROS conventions (ENU yaw, pitch positive nose down; the raw ANPP angles stay in `euler_orientation`); covariance `-1` marks unavailable estimates. |
+| `/adnav_node/imu` | `sensor_msgs/msg/Imu` | Keep-last depth 10; device orientation/angular-rate values where decoded, converted to ROS conventions (ENU yaw, pitch positive nose down; the raw ANPP angles stay in `euler_orientation`); uses the latest packet-20-derived timestamp, with receipt time before packet 20; covariance `-1` marks unavailable estimates. |
 | `/adnav_node/imu_raw` | `sensor_msgs/msg/Imu` | Keep-last depth 10; raw-sensor packet values. |
 | `/adnav_node/nav_sat_fix` | `sensor_msgs/msg/NavSatFix` | Keep-last depth 10; packet 20 navigation solution. |
 | `/adnav_node/magnetic_field` | `sensor_msgs/msg/MagneticField` | Keep-last depth 10; raw-sensors packet. |
@@ -57,7 +57,6 @@ The launch profile names the node `adnav_node` (the C++ node's own default name 
 | `/adnav_node/packet_timer_period` | `adnav_interfaces/srv/PacketTimerPeriod` | Service QoS: default service profile. |
 | `/adnav_node/request_packet` | `adnav_interfaces/srv/RequestPackets` | Service QoS: default service profile. |
 | `/adnav_node/ntrip` | `adnav_interfaces/srv/Ntrip` | Service QoS: default service profile. Credentials are request fields, not launch YAML defaults. |
-| `/adnav_node/installation_alignment` | `adnav_interfaces/srv/InstallationAlignment` | Service QoS: default service profile. |
 | `odometry/wheel` | `nav_msgs/msg/Odometry` | Subscription; forwarded as an external odometer packet unless disabled. |
 | Local odometry topic | `nav_msgs/msg/Odometry` | Optional subscription; forwarded as external body velocity when configured. |
 
@@ -100,8 +99,8 @@ The packet uses one common standard deviation, conservatively bounded from the t
 ## Prerequisites
 
 - ROS 2 Jazzy on Ubuntu 24.04 and a C++ build toolchain (`colcon`, CMake, and the ROS 2 development packages).
-- `adnav_driver/package.xml` dependencies include `rclcpp`, `std_msgs`, `sensor_msgs`, `geometry_msgs`, `nav_msgs`, `tf2`, `tf2_ros`, `std_srvs`, and `adnav_interfaces`; testing uses `ament_lint_common`.
-- Build the sibling `adnav_interfaces` package as part of this submodule. Its generated interfaces use the message/service definitions in the vendored `an-ros-common` checkout.
+- `adnav_driver/package.xml` dependencies include `rclcpp`, `std_msgs`, `sensor_msgs`, `geometry_msgs`, `nav_msgs`, `tf2`, `tf2_ros`, `std_srvs`, and `adnav_interfaces`; testing uses `ament_lint_common` and `ament_cmake_gtest`.
+- Build the sibling `adnav_interfaces` package as part of this submodule. Its generated interfaces use message/service definitions in the vendored `an-ros-common` checkout, including the legacy installation-alignment service type used by `atlas_ins_odom_bridge`; the `adnav_driver` node itself does not expose that service.
 - Device access and a compatible serial/network connection for hardware operation.
 
 ## Build and run

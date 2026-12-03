@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "packet_contract.hpp"
 
 namespace adnav {
@@ -54,6 +56,52 @@ TEST(PacketTimestamp, MonotonicAdjustmentOnlyMovesBackwardsOrEqualValues) {
   EXPECT_EQ(monotonicStampNanoseconds(100, 0), 100);
   EXPECT_EQ(monotonicStampNanoseconds(100, 100), 101);
   EXPECT_EQ(monotonicStampNanoseconds(99, 100), 101);
+  EXPECT_EQ(monotonicStampNanoseconds(0, 100), 101);
+  EXPECT_EQ(monotonicStampNanoseconds(-1, 100), 101);
+  EXPECT_EQ(monotonicStampNanoseconds(0, 0), 0);
+}
+
+TEST(Acknowledgement, MatchesPacketIdAndCrc) {
+  const AcknowledgeIdentity expected{packet_id_packet_timer_period, 0x1234};
+  acknowledge_packet_t actual{};
+  actual.packet_id = packet_id_packet_timer_period;
+  actual.packet_crc = 0x1234;
+  EXPECT_TRUE(acknowledgementMatches(expected, actual));
+
+  actual.packet_id = packet_id_packet_periods;
+  EXPECT_FALSE(acknowledgementMatches(expected, actual));
+  actual.packet_id = packet_id_packet_timer_period;
+  actual.packet_crc++;
+  EXPECT_FALSE(acknowledgementMatches(expected, actual));
+}
+
+TEST(WheelSample, RejectsInvalidSpeedAndTimestamps) {
+  constexpr int64_t previous_stamp = 1000000000;
+  EXPECT_TRUE(isValidWheelSample(1.25, previous_stamp + 1, previous_stamp,
+                                 true));
+  EXPECT_FALSE(isValidWheelSample(
+      std::numeric_limits<double>::infinity(), previous_stamp + 1,
+      previous_stamp, true));
+  EXPECT_FALSE(isValidWheelSample(
+      std::numeric_limits<double>::quiet_NaN(), previous_stamp + 1,
+      previous_stamp, true));
+  EXPECT_FALSE(isValidWheelSample(
+      static_cast<double>(std::numeric_limits<float>::max()) * 2.0,
+      previous_stamp + 1, previous_stamp, true));
+  EXPECT_FALSE(isValidWheelSample(1.0, 0, previous_stamp, true));
+  EXPECT_FALSE(
+      isValidWheelSample(1.0, previous_stamp, previous_stamp, true));
+  EXPECT_FALSE(
+      isValidWheelSample(1.0, previous_stamp - 1, previous_stamp, true));
+  EXPECT_TRUE(isValidWheelSample(1.0, previous_stamp, 0, false));
+}
+
+TEST(PublicationUpdates, ImuPublishesOnceForEitherOrBothDataSources) {
+  EXPECT_FALSE(shouldPublishImu(kPacket39Update, false));
+  EXPECT_TRUE(shouldPublishImu(kPacket39Update, true));
+  EXPECT_TRUE(shouldPublishImu(kPacket42Update, true));
+  EXPECT_TRUE(shouldPublishImu(kPacket39Update | kPacket42Update, true));
+  EXPECT_FALSE(shouldPublishImu(kPacket20Update, true));
 }
 
 } // namespace

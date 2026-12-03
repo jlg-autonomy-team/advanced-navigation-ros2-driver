@@ -39,6 +39,7 @@
 #include <chrono>       // Time, std::chrono
 #include <functional>   // std::placeholder
 #include <memory>       // smart pointers
+#include <set>          // std::set
 #include <vector>       // std::vector
 #include <string>       // std::string
 #include <map>           // std::map
@@ -55,28 +56,26 @@
 #include <rs232.h>
 
 // Adnav_interfaces
+#include <adnav_interfaces/msg/angular_acceleration.hpp>
+#include <adnav_interfaces/msg/angular_velocity.hpp>
+#include <adnav_interfaces/msg/body_acceleration.hpp>
+#include <adnav_interfaces/msg/body_velocity.hpp>
+#include <adnav_interfaces/msg/euler_orientation.hpp>
+#include <adnav_interfaces/msg/euler_std_dev.hpp>
 #include <adnav_interfaces/msg/filter_status.hpp>
 #include <adnav_interfaces/msg/llh.hpp>
+#include <adnav_interfaces/msg/ned_velocity.hpp>
+#include <adnav_interfaces/msg/odometer_state.hpp>
+#include <adnav_interfaces/msg/position_std_dev.hpp>
+#include <adnav_interfaces/msg/quaternion_orientation.hpp>
+#include <adnav_interfaces/msg/quaternion_std_dev.hpp>
 #include <adnav_interfaces/msg/status_packet.hpp>
 #include <adnav_interfaces/msg/system_status.hpp>
-#include <adnav_interfaces/srv/installation_alignment.hpp>
+#include <adnav_interfaces/msg/velocity_std_dev.hpp>
 #include <adnav_interfaces/srv/ntrip.hpp>
 #include <adnav_interfaces/srv/packet_periods.hpp>
 #include <adnav_interfaces/srv/packet_timer_period.hpp>
 #include <adnav_interfaces/srv/request_packets.hpp>
-// ADV-153: Phase 3 message definitions for lightweight per-packet raw topics
-#include <adnav_interfaces/msg/position_std_dev.hpp>
-#include <adnav_interfaces/msg/velocity_std_dev.hpp>
-#include <adnav_interfaces/msg/odometer_state.hpp>
-#include <adnav_interfaces/msg/quaternion_std_dev.hpp>
-#include <adnav_interfaces/msg/euler_std_dev.hpp>
-#include <adnav_interfaces/msg/body_velocity.hpp>
-#include <adnav_interfaces/msg/ned_velocity.hpp>
-#include <adnav_interfaces/msg/body_acceleration.hpp>
-#include <adnav_interfaces/msg/quaternion_orientation.hpp>
-#include <adnav_interfaces/msg/euler_orientation.hpp>
-#include <adnav_interfaces/msg/angular_velocity.hpp>
-#include <adnav_interfaces/msg/angular_acceleration.hpp>
 
 // ROS2 Packages, Services, Messages
 #include <geometry_msgs/msg/pose.hpp>
@@ -192,7 +191,6 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     adnav::Logger rtcm_logger_;
 
     // ANPP Packet variables
-    acknowledge_packet_t acknowledge_packet_;  // only access with protection of acknowledge_mutex_
     device_information_packet_t device_information_packet_;
 
     // Msgs. Only access with protection of messages_mutex_
@@ -224,6 +222,8 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     adnav_interfaces::msg::NedVelocity             ned_velocity_msg_;
     adnav_interfaces::msg::AngularAcceleration     angular_acceleration_msg_;
     bool have_ecef_position_ = false;
+    rclcpp::Time latest_packet20_stamp_;
+    bool have_packet20_stamp_ = false;
 
     // Publishers
     rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr             		imu_pub_;
@@ -302,19 +302,20 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     rclcpp::Service<std_srvs::srv::Empty>::SharedPtr restart_read_srv_;
     rclcpp::Service<adnav_interfaces::srv::RequestPackets>::SharedPtr request_packet_srv_;
     rclcpp::Service<adnav_interfaces::srv::Ntrip>::SharedPtr ntrip_srv_;
-    rclcpp::Service<adnav_interfaces::srv::InstallationAlignment>::SharedPtr installation_alignment_srv_;
 
     // Threading variables
     std::mutex messages_mutex_;
     uint32_t pending_updates_ = 0;
     bool have_euler_orientation_ = false;
 
+    std::mutex acknowledge_request_mutex_;
     std::mutex acknowledge_mutex_;
     std::condition_variable srv_cv_;
-    bool acknowledge_recieve_;
-    // Startup configs whose Acknowledge Packet missed the startup wait, keyed by acknowledged packet ID.
+    std::set<AcknowledgeIdentity> pending_acknowledgements_;
+    std::map<AcknowledgeIdentity, acknowledge_packet_t> received_acknowledgements_;
+    // Startup replies that missed their wait, keyed by the echoed packet ID and CRC.
     // Only access with protection of acknowledge_mutex_.
-    std::map<uint8_t, std::string> startup_acknowledges_awaiting_late_reply_;
+    std::map<AcknowledgeIdentity, std::string> startup_acknowledgements_awaiting_late_reply_;
 
     // NTRIP Variables
     std::unique_ptr<adnav::ntrip::Client> ntrip_client_;
@@ -332,7 +333,8 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     void createSubscriptions();
     void createServices();
     void deviceSetup();
-    void pumpAndLogAcknowledge(const std::string& label, uint8_t expected_acknowledged_packet_id);
+    void pumpAndLogAcknowledge(const std::string& label,
+                               const AcknowledgeIdentity& expected);
     void setupParamService();
     void setupParams();
 
@@ -350,6 +352,7 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     rclcpp::Time packet20Time(const system_state_packet_t &packet,
                               const rclcpp::Time &receipt);
     void stampHeader(std_msgs::msg::Header &header, const rclcpp::Time &stamp);
+    void stampImuMessage(const rclcpp::Time &receipt);
     void markUpdate(uint32_t update);
 
     //~~~~~~ ROS Services
@@ -361,9 +364,6 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
         std::shared_ptr<adnav_interfaces::srv::RequestPackets::Response> response);
     void srvNtrip(const std::shared_ptr<adnav_interfaces::srv::Ntrip::Request> request,
         std::shared_ptr<adnav_interfaces::srv::Ntrip::Response> response);
-    void srvInstallationAlignment(
-        const std::shared_ptr<adnav_interfaces::srv::InstallationAlignment::Request> request,
-        std::shared_ptr<adnav_interfaces::srv::InstallationAlignment::Response> response);
 
     //~~~~~~ Parameter Functions
     rcl_interfaces::msg::SetParametersResult ParamSetCallback(const std::vector<rclcpp::Parameter>& Params);
@@ -386,14 +386,20 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
 
 
     //~~~~~~ Device Communication Functions
-    void encodeAndSend(an_packet_t* an_packet);
-    adnav_interfaces::msg::RawAcknowledge AcknowledgeHandler();
+    bool encodeAndSend(an_packet_t* an_packet,
+                       AcknowledgeIdentity* expected_acknowledgement = nullptr);
+    bool takeAcknowledgement(const AcknowledgeIdentity& expected,
+                             acknowledge_packet_t& acknowledgement);
+    adnav_interfaces::msg::RawAcknowledge AcknowledgeHandler(
+        const AcknowledgeIdentity& expected);
+    bool sendPacketTimer(int packet_timer_period, bool utc_sync,
+                         bool permanent, AcknowledgeIdentity& expected);
+    bool sendPacketPeriods(
+        const std::vector<adnav_interfaces::msg::PacketPeriod>& periods,
+        bool clear_existing, bool permanent, AcknowledgeIdentity& expected);
     adnav_interfaces::msg::RawAcknowledge SendPacketTimer(int packet_timer_period, bool utc_sync = true , bool permanent = true);
     adnav_interfaces::msg::RawAcknowledge SendPacketPeriods(const std::vector<adnav_interfaces::msg::PacketPeriod>& periods,
         bool clear_existing = true, bool permanent = true);
-    // ADV-153: sends an Installation Alignment Packet (ANPP 185) built from a roll/pitch offset
-    // only (yaw offset always 0 - see InstallationAlignment.srv for the full rationale).
-    adnav_interfaces::msg::RawAcknowledge SendInstallationAlignment(double roll, double pitch, bool permanent = true);
 
     //~~~~~~ Decoders
     void decodePackets(an_decoder_t &an_decoder, const int &bytes_received);
