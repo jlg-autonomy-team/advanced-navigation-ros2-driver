@@ -35,58 +35,66 @@
 #include <fstream>
 
 // C++ System Headers
+#include <algorithm>    // std::max
 #include <chrono>       // Time, std::chrono
 #include <functional>   // std::placeholder
 #include <memory>       // smart pointers
+#include <set>          // std::set
 #include <vector>       // std::vector
-#include <array>        // std::array
 #include <string>       // std::string
+#include <map>           // std::map
 #include <mutex>        // std::mutex, std:unique_lock
 #include <condition_variable>   // std::condition_variable
 
-#include <rs232.h>
-#include <an_packet_protocol.h>
-#include <ins_packets.h>
-#include <adnav_utils.h>
+#include "packet_contract.hpp"
 #include <adnav_comms.h>
 #include <adnav_logger.h>
 #include <adnav_ntrip.h>
+#include <adnav_utils.h>
+#include <an_packet_protocol.h>
+#include <ins_packets.h>
+#include <rs232.h>
 
 // Adnav_interfaces
+#include <adnav_interfaces/msg/angular_acceleration.hpp>
+#include <adnav_interfaces/msg/angular_velocity.hpp>
+#include <adnav_interfaces/msg/body_acceleration.hpp>
+#include <adnav_interfaces/msg/body_velocity.hpp>
+#include <adnav_interfaces/msg/euler_orientation.hpp>
+#include <adnav_interfaces/msg/euler_std_dev.hpp>
+#include <adnav_interfaces/msg/filter_status.hpp>
+#include <adnav_interfaces/msg/llh.hpp>
+#include <adnav_interfaces/msg/ned_velocity.hpp>
+#include <adnav_interfaces/msg/odometer_state.hpp>
+#include <adnav_interfaces/msg/position_std_dev.hpp>
+#include <adnav_interfaces/msg/quaternion_orientation.hpp>
+#include <adnav_interfaces/msg/quaternion_std_dev.hpp>
+#include <adnav_interfaces/msg/status_packet.hpp>
+#include <adnav_interfaces/msg/system_status.hpp>
+#include <adnav_interfaces/msg/velocity_std_dev.hpp>
+#include <adnav_interfaces/srv/ntrip.hpp>
 #include <adnav_interfaces/srv/packet_periods.hpp>
 #include <adnav_interfaces/srv/packet_timer_period.hpp>
 #include <adnav_interfaces/srv/request_packets.hpp>
-#include <adnav_interfaces/srv/ntrip.hpp>
-#include <adnav_interfaces/srv/installation_alignment.hpp>
-#include <adnav_interfaces/msg/llh.hpp>
-// ADV-153: Phase 3 message definitions for lightweight per-packet raw topics
-#include <adnav_interfaces/msg/position_std_dev.hpp>
-#include <adnav_interfaces/msg/velocity_std_dev.hpp>
-#include <adnav_interfaces/msg/quaternion_std_dev.hpp>
-#include <adnav_interfaces/msg/euler_std_dev.hpp>
-#include <adnav_interfaces/msg/body_velocity.hpp>
-#include <adnav_interfaces/msg/ned_velocity.hpp>
-#include <adnav_interfaces/msg/body_acceleration.hpp>
-#include <adnav_interfaces/msg/quaternion_orientation.hpp>
-#include <adnav_interfaces/msg/euler_orientation.hpp>
-#include <adnav_interfaces/msg/angular_velocity.hpp>
-#include <adnav_interfaces/msg/angular_acceleration.hpp>
 
 // ROS2 Packages, Services, Messages
-#include <rclcpp/rclcpp.hpp>
-#include <tf2/LinearMath/Quaternion.h>
-#include <rcl_interfaces/msg/set_parameters_result.hpp>
-#include <std_msgs/msg/string.hpp>
-#include <sensor_msgs/msg/nav_sat_fix.hpp>
-#include <sensor_msgs/msg/time_reference.hpp>
-#include <sensor_msgs/msg/imu.hpp>
-#include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/pose.hpp>
-#include <diagnostic_msgs/msg/diagnostic_array.hpp>
-#include <sensor_msgs/msg/magnetic_field.hpp>
-#include <sensor_msgs/msg/temperature.hpp>
+#include <geometry_msgs/msg/twist.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+#include <rcl_interfaces/msg/set_parameters_result.hpp>
+#include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/fluid_pressure.hpp>
+#include <sensor_msgs/msg/imu.hpp>
+#include <sensor_msgs/msg/magnetic_field.hpp>
+#include <sensor_msgs/msg/nav_sat_fix.hpp>
+#include <sensor_msgs/msg/temperature.hpp>
+#include <sensor_msgs/msg/time_reference.hpp>
+#include <std_msgs/msg/header.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/empty.hpp>
+#include <tf2/LinearMath/Quaternion.h>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
 
 #if defined(WIN32) || defined(_WIN32)
     #pragma comment(lib, "ws2_32.lib")  // Winsock Library
@@ -115,18 +123,9 @@ constexpr const int    DEFAULT_BAUD_RATE = 115200;
 constexpr const int    DEFAULT_TIMER_PERIOD = 20000;
 constexpr const int    DEFAULT_PACKET_TIMER_PERIOD = 10000;
 constexpr const char * DEFAULT_COM_PORT = "ttyUSB0";
-constexpr const int    DEFAULT_PACKET_REQUEST[18] = {
-    20, 10,
-    23, 10,
-    24, 10,
-    25, 10,
-    26, 10,
-    28, 10,
-    39, 10,
-    42, 10,
-    43, 10
-};
-constexpr const char * DEFAULT_PACKET_REQUEST_STR =
+constexpr const int DEFAULT_PACKET_REQUEST[18] = {
+    20, 10, 23, 10, 24, 10, 25, 10, 26, 10, 28, 10, 39, 10, 42, 10, 43, 10};
+constexpr const char *DEFAULT_PACKET_REQUEST_STR =
     "20, 10, 23, 10, 24, 10, 25, 10, 26, 10, 28, 10, 39, 10, 42, 10, 43, 10";
 constexpr const char * DEFAULT_IP_ADDRESS = "0.0.0.0";
 constexpr const bool   DEFAULT_NTRIP_STATE = false;
@@ -163,6 +162,8 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     ~Driver();
 
  private:
+    an_decoder_t receive_decoder_{};
+
     // Debug variables
     int pub_num_ = 0, P28_num_ = 0, P20_num_ = 0, P27_num_ = 0, P33_num_ = 0, P0_num_ = 0;
 
@@ -177,32 +178,12 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
 
     // device communication settings
     std::unique_ptr<adnav::Communicator> communicator_;
+    std::mutex communicator_write_mutex_;
     adnav_connections_data_t comms_data_;
 
     // Packet settings;
     std::vector<int64_t> packet_request_;
     int packet_timer_period_;
-
-    // ADV-153: Dual Antenna Configuration (ANPP 196) - sent once at startup from YAML params
-    // (not a runtime service) since it describes a fixed physical antenna mounting, same as
-    // frame_id_. Disabled by default so single-antenna platforms are unaffected.
-    bool dual_antenna_configuration_enabled_ = false;
-    bool dual_antenna_automatic_offset_enabled_ = true;
-    uint8_t dual_antenna_automatic_offset_orientation_ = 0;
-    std::array<float, 3> dual_antenna_manual_offset_ = {0.0f, 0.0f, 0.0f};
-    bool dual_antenna_configuration_permanent_ = true;
-
-    // ADV-153: primary GNSS antenna's lever arm offset from the IMU reference point, in metres,
-    // FRD body frame - part of the Installation Alignment Packet (ANPP 185), included in every
-    // SendInstallationAlignment() call regardless of caller (see that function's doc comment).
-    // Sent once at startup (roll=pitch=0, not the dynamic calibration) only if enabled, since it
-    // describes a fixed physical measurement like dual_antenna_manual_offset_ above.
-    std::array<float, 3> gnss_antenna_offset_ = {0.0f, 0.0f, 0.0f};
-    bool gnss_antenna_offset_configuration_enabled_ = false;
-    // Defaults to non-permanent: this startup call always uses roll=pitch=0, so making it
-    // permanent would silently reset any previously permanently-calibrated installation
-    // alignment roll/pitch back to zero on every normal boot.
-    bool gnss_antenna_offset_configuration_permanent_ = false;
 
     // Log files.
     std::string log_path_;
@@ -210,7 +191,6 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     adnav::Logger rtcm_logger_;
 
     // ANPP Packet variables
-    acknowledge_packet_t acknowledge_packet_;  // only access with protection of acknowledge_mutex_
     device_information_packet_t device_information_packet_;
 
     // Msgs. Only access with protection of messages_mutex_
@@ -224,12 +204,14 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     // ADV-153: Packet-20 linear and angular velocity source for the bridge's /ins/twist topic.
     geometry_msgs::msg::Twist       twist_msg_;
     geometry_msgs::msg::Pose        pose_msg_;
-    diagnostic_msgs::msg::DiagnosticStatus system_status_msg_;
-    diagnostic_msgs::msg::DiagnosticStatus filter_status_msg_;
+    adnav_interfaces::msg::SystemStatus system_status_msg_;
+    adnav_interfaces::msg::FilterStatus filter_status_msg_;
+    adnav_interfaces::msg::StatusPacket status_packet_msg_;
 
     // ADV-153 Phase 3: lightweight per-packet raw messages.
     adnav_interfaces::msg::PositionStdDev          position_std_dev_msg_;
     adnav_interfaces::msg::VelocityStdDev          velocity_std_dev_msg_;
+    adnav_interfaces::msg::OdometerState           odometer_state_msg_;
     adnav_interfaces::msg::QuaternionStdDev         quaternion_std_dev_msg_;
     adnav_interfaces::msg::EulerStdDev              euler_std_dev_msg_;
     adnav_interfaces::msg::BodyVelocity             body_velocity_msg_;
@@ -239,6 +221,9 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     adnav_interfaces::msg::AngularVelocity         angular_velocity_msg_;
     adnav_interfaces::msg::NedVelocity             ned_velocity_msg_;
     adnav_interfaces::msg::AngularAcceleration     angular_acceleration_msg_;
+    bool have_ecef_position_ = false;
+    rclcpp::Time latest_packet20_stamp_;
+    bool have_packet20_stamp_ = false;
 
     // Publishers
     rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr             		imu_pub_;
@@ -250,18 +235,26 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     // ADV-153: consumed by atlas_ins_odom_bridge for /ins/twist.
     rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr 				twist_pub_;
     rclcpp::Publisher<geometry_msgs::msg::Pose>::SharedPtr 					pose_pub_;
-    rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticStatus>::SharedPtr 	system_status_pub_;
-    rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticStatus>::SharedPtr 	filter_status_pub_;
+    rclcpp::Publisher<adnav_interfaces::msg::SystemStatus>::SharedPtr
+        system_status_pub_;
+    rclcpp::Publisher<adnav_interfaces::msg::FilterStatus>::SharedPtr
+        filter_status_pub_;
+    rclcpp::Publisher<adnav_interfaces::msg::StatusPacket>::SharedPtr
+        status_pub_;
 
     // ADV-153 Phase 3: lightweight per-packet raw topic publishers
     rclcpp::Publisher<adnav_interfaces::msg::PositionStdDev>::SharedPtr        position_std_dev_pub_;
     rclcpp::Publisher<adnav_interfaces::msg::VelocityStdDev>::SharedPtr        velocity_std_dev_pub_;
+    rclcpp::Publisher<adnav_interfaces::msg::OdometerState>::SharedPtr         odometer_state_pub_;
     rclcpp::Publisher<adnav_interfaces::msg::NedVelocity>::SharedPtr           ned_velocity_pub_;
     rclcpp::Publisher<adnav_interfaces::msg::QuaternionStdDev>::SharedPtr      quaternion_std_dev_pub_;
+    rclcpp::Publisher<adnav_interfaces::msg::EulerStdDev>::SharedPtr
+        euler_std_dev_pub_;
     rclcpp::Publisher<adnav_interfaces::msg::BodyVelocity>::SharedPtr          body_velocity_pub_;
     rclcpp::Publisher<adnav_interfaces::msg::BodyAcceleration>::SharedPtr      body_acceleration_pub_;
     rclcpp::Publisher<adnav_interfaces::msg::QuaternionOrientation>::SharedPtr quaternion_orientation_pub_;
-    rclcpp::Publisher<adnav_interfaces::msg::EulerOrientation>::SharedPtr      euler_orientation_pub_;
+    rclcpp::Publisher<adnav_interfaces::msg::EulerOrientation>::SharedPtr
+        euler_orientation_pub_;
     rclcpp::Publisher<adnav_interfaces::msg::AngularVelocity>::SharedPtr       angular_velocity_pub_;
     rclcpp::Publisher<adnav_interfaces::msg::AngularAcceleration>::SharedPtr   angular_acceleration_pub_;
 
@@ -280,6 +273,21 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     std::shared_ptr<rclcpp::ParameterCallbackHandle> packet_request_cb_;
     std::shared_ptr<rclcpp::ParameterCallbackHandle> packet_timer_cb_;
 
+    // Wheel odometry forwarded to the INS as external odometer packets (ANPP 67)
+    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr wheel_odom_sub_;
+    double wheel_distance_m_ = 0.0;
+    bool have_last_wheel_stamp_ = false;
+    rclcpp::Time last_wheel_stamp_;
+    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr local_odom_sub_;
+    std::unique_ptr<tf2_ros::Buffer> local_velocity_tf_buffer_;
+    std::unique_ptr<tf2_ros::TransformListener> local_velocity_tf_listener_;
+    std::string local_velocity_sensor_frame_;
+    double local_velocity_maximum_age_s_ = 0.2;
+    double local_velocity_minimum_standard_deviation_m_s_ = 0.0;
+    double local_velocity_standard_deviation_scale_ = 1.0;
+    bool have_last_local_velocity_stamp_ = false;
+    rclcpp::Time last_local_velocity_stamp_;
+
     // Timers
     rclcpp::TimerBase::SharedPtr publish_timer_;
     rclcpp::TimerBase::SharedPtr read_timer_;
@@ -294,45 +302,20 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     rclcpp::Service<std_srvs::srv::Empty>::SharedPtr restart_read_srv_;
     rclcpp::Service<adnav_interfaces::srv::RequestPackets>::SharedPtr request_packet_srv_;
     rclcpp::Service<adnav_interfaces::srv::Ntrip>::SharedPtr ntrip_srv_;
-    rclcpp::Service<adnav_interfaces::srv::InstallationAlignment>::SharedPtr installation_alignment_srv_;
 
     // Threading variables
     std::mutex messages_mutex_;
-    std::condition_variable msg_cv_;
-    bool msg_write_done_;
+    uint32_t pending_updates_ = 0;
+    bool have_euler_orientation_ = false;
 
-    // ADV-153: per-topic "has new data since the last publish tick" tracking. publishTimerCallback()
-    // previously republished every cached message on every tick once ANY decoder ran (msg_write_done_
-    // is shared across all of them), so topics whose underlying packet hadn't actually been
-    // re-decoded since the last tick got duplicate publishes with stale/repeated content and
-    // timestamps. Each decoder now only marks its own message(s) dirty on a successful decode, and
-    // publishTimerCallback() only publishes (and clears) topics that are actually dirty.
-    struct DirtyFlags {
-        bool nav_sat_fix = false;
-        bool twist = false;
-        bool imu = false;
-        bool imu_raw = false;
-        bool system_status = false;
-        bool filter_status = false;
-        bool magnetic_field = false;
-        bool barometric_pressure = false;
-        bool temperature = false;
-        bool pose = false;
-        bool position_std_dev = false;
-        bool velocity_std_dev = false;
-        bool ned_velocity = false;
-        bool quaternion_std_dev = false;
-        bool body_velocity = false;
-        bool body_acceleration = false;
-        bool quaternion_orientation = false;
-        bool euler_orientation = false;
-        bool angular_velocity = false;
-        bool angular_acceleration = false;
-    } dirty_;  // only access with protection of messages_mutex_, same as the msgs themselves
-
+    std::mutex acknowledge_request_mutex_;
     std::mutex acknowledge_mutex_;
     std::condition_variable srv_cv_;
-    bool acknowledge_recieve_;
+    std::set<AcknowledgeIdentity> pending_acknowledgements_;
+    std::map<AcknowledgeIdentity, acknowledge_packet_t> received_acknowledgements_;
+    // Startup replies that missed their wait, keyed by the echoed packet ID and CRC.
+    // Only access with protection of acknowledge_mutex_.
+    std::map<AcknowledgeIdentity, std::string> startup_acknowledgements_awaiting_late_reply_;
 
     // NTRIP Variables
     std::unique_ptr<adnav::ntrip::Client> ntrip_client_;
@@ -347,22 +330,30 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     void waitForDevicePacket();
     void requestDeviceInfo();
     void createPublishers();
+    void createSubscriptions();
     void createServices();
     void deviceSetup();
-    void pumpAndLogAcknowledge(const std::string& label);
+    void pumpAndLogAcknowledge(const std::string& label,
+                               const AcknowledgeIdentity& expected);
     void setupParamService();
     void setupParams();
 
     //~~~~~~ Control Functions
     void recievePackets();
     void publishTimerCallback();
+    void wheelOdomCallback(const nav_msgs::msg::Odometry::SharedPtr msg);
+    void localOdomCallback(const nav_msgs::msg::Odometry::SharedPtr msg);
     void RestartPublisher();
     void RestartReader();
 
     //~~~~~~ Logging Functions
     void openLogFile();
-    void statusErrLog(const std::string& errmsg);
-    void statusWarnLog(const std::string& warnmsg);
+    rclcpp::Time receiptTime();
+    rclcpp::Time packet20Time(const system_state_packet_t &packet,
+                              const rclcpp::Time &receipt);
+    void stampHeader(std_msgs::msg::Header &header, const rclcpp::Time &stamp);
+    void stampImuMessage(const rclcpp::Time &receipt);
+    void markUpdate(uint32_t update);
 
     //~~~~~~ ROS Services
     void srvPacketPeriods(const std::shared_ptr<adnav_interfaces::srv::PacketPeriods::Request> request,
@@ -373,9 +364,6 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
         std::shared_ptr<adnav_interfaces::srv::RequestPackets::Response> response);
     void srvNtrip(const std::shared_ptr<adnav_interfaces::srv::Ntrip::Request> request,
         std::shared_ptr<adnav_interfaces::srv::Ntrip::Response> response);
-    void srvInstallationAlignment(
-        const std::shared_ptr<adnav_interfaces::srv::InstallationAlignment::Request> request,
-        std::shared_ptr<adnav_interfaces::srv::InstallationAlignment::Response> response);
 
     //~~~~~~ Parameter Functions
     rcl_interfaces::msg::SetParametersResult ParamSetCallback(const std::vector<rclcpp::Parameter>& Params);
@@ -398,19 +386,20 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
 
 
     //~~~~~~ Device Communication Functions
-    void encodeAndSend(an_packet_t* an_packet);
-    adnav_interfaces::msg::RawAcknowledge AcknowledgeHandler();
+    bool encodeAndSend(an_packet_t* an_packet,
+                       AcknowledgeIdentity* expected_acknowledgement = nullptr);
+    bool takeAcknowledgement(const AcknowledgeIdentity& expected,
+                             acknowledge_packet_t& acknowledgement);
+    adnav_interfaces::msg::RawAcknowledge AcknowledgeHandler(
+        const AcknowledgeIdentity& expected);
+    bool sendPacketTimer(int packet_timer_period, bool utc_sync,
+                         bool permanent, AcknowledgeIdentity& expected);
+    bool sendPacketPeriods(
+        const std::vector<adnav_interfaces::msg::PacketPeriod>& periods,
+        bool clear_existing, bool permanent, AcknowledgeIdentity& expected);
     adnav_interfaces::msg::RawAcknowledge SendPacketTimer(int packet_timer_period, bool utc_sync = true , bool permanent = true);
     adnav_interfaces::msg::RawAcknowledge SendPacketPeriods(const std::vector<adnav_interfaces::msg::PacketPeriod>& periods,
         bool clear_existing = true, bool permanent = true);
-    // ADV-153: sends an Installation Alignment Packet (ANPP 185) built from a roll/pitch offset
-    // only (yaw offset always 0 - see InstallationAlignment.srv for the full rationale).
-    adnav_interfaces::msg::RawAcknowledge SendInstallationAlignment(double roll, double pitch, bool permanent = true);
-    // ADV-153: sends a Dual Antenna Configuration Packet (ANPP 196) built from the
-    // dual_antenna_* parameters - see deviceSetup().
-    adnav_interfaces::msg::RawAcknowledge SendDualAntennaConfiguration(
-        bool automatic_offset_enabled, uint8_t automatic_offset_orientation,
-        const std::array<float, 3>& manual_offset, bool permanent = true);
 
     //~~~~~~ Decoders
     void decodePackets(an_decoder_t &an_decoder, const int &bytes_received);
@@ -424,6 +413,7 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     void statusRosDecoder(an_packet_t* an_packet);
     void positionStdDevRosDecoder(an_packet_t* an_packet);
     void velocityStdDevRosDecoder(an_packet_t* an_packet);
+    void odometerStateRosDecoder(an_packet_t* an_packet);
     void bodyVelocityRosDecoder(an_packet_t* an_packet);
     void bodyAccelRosDecoder(an_packet_t* an_packet);
     void quaternionOrientRosDecoder(an_packet_t* an_packet);
