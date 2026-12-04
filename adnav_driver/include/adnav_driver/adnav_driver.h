@@ -36,6 +36,7 @@
 
 // C++ System Headers
 #include <algorithm>    // std::max
+#include <array>
 #include <chrono>       // Time, std::chrono
 #include <functional>   // std::placeholder
 #include <memory>       // smart pointers
@@ -72,6 +73,7 @@
 #include <adnav_interfaces/msg/status_packet.hpp>
 #include <adnav_interfaces/msg/system_status.hpp>
 #include <adnav_interfaces/msg/velocity_std_dev.hpp>
+#include <adnav_interfaces/srv/installation_alignment.hpp>
 #include <adnav_interfaces/srv/ntrip.hpp>
 #include <adnav_interfaces/srv/packet_periods.hpp>
 #include <adnav_interfaces/srv/packet_timer_period.hpp>
@@ -184,6 +186,14 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     // Packet settings;
     std::vector<int64_t> packet_request_;
     int packet_timer_period_;
+    bool dual_antenna_configuration_enabled_ = false;
+    bool dual_antenna_automatic_offset_enabled_ = true;
+    uint8_t dual_antenna_automatic_offset_orientation_ = 0;
+    std::array<float, 3> dual_antenna_manual_offset_{0.0f, 0.0f, 0.0f};
+    bool dual_antenna_configuration_permanent_ = true;
+    std::array<float, 3> gnss_antenna_offset_{0.0f, 0.0f, 0.0f};
+    bool gnss_antenna_offset_configuration_enabled_ = false;
+    bool gnss_antenna_offset_configuration_permanent_ = false;
 
     // Log files.
     std::string log_path_;
@@ -302,6 +312,8 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     rclcpp::Service<std_srvs::srv::Empty>::SharedPtr restart_read_srv_;
     rclcpp::Service<adnav_interfaces::srv::RequestPackets>::SharedPtr request_packet_srv_;
     rclcpp::Service<adnav_interfaces::srv::Ntrip>::SharedPtr ntrip_srv_;
+    rclcpp::Service<adnav_interfaces::srv::InstallationAlignment>::SharedPtr
+        installation_alignment_srv_;
 
     // Threading variables
     std::mutex messages_mutex_;
@@ -364,6 +376,11 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
         std::shared_ptr<adnav_interfaces::srv::RequestPackets::Response> response);
     void srvNtrip(const std::shared_ptr<adnav_interfaces::srv::Ntrip::Request> request,
         std::shared_ptr<adnav_interfaces::srv::Ntrip::Response> response);
+    void srvInstallationAlignment(
+        const std::shared_ptr<
+            adnav_interfaces::srv::InstallationAlignment::Request> request,
+        std::shared_ptr<
+            adnav_interfaces::srv::InstallationAlignment::Response> response);
 
     //~~~~~~ Parameter Functions
     rcl_interfaces::msg::SetParametersResult ParamSetCallback(const std::vector<rclcpp::Parameter>& Params);
@@ -397,9 +414,18 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     bool sendPacketPeriods(
         const std::vector<adnav_interfaces::msg::PacketPeriod>& periods,
         bool clear_existing, bool permanent, AcknowledgeIdentity& expected);
+    bool sendInstallationAlignment(
+        double roll, double pitch, bool permanent,
+        AcknowledgeIdentity& expected);
+    bool sendDualAntennaConfiguration(
+        bool automatic_offset_enabled, uint8_t automatic_offset_orientation,
+        const std::array<float, 3>& manual_offset, bool permanent,
+        AcknowledgeIdentity& expected);
     adnav_interfaces::msg::RawAcknowledge SendPacketTimer(int packet_timer_period, bool utc_sync = true , bool permanent = true);
     adnav_interfaces::msg::RawAcknowledge SendPacketPeriods(const std::vector<adnav_interfaces::msg::PacketPeriod>& periods,
         bool clear_existing = true, bool permanent = true);
+    adnav_interfaces::msg::RawAcknowledge SendInstallationAlignment(
+        double roll, double pitch, bool permanent = true);
 
     //~~~~~~ Decoders
     void decodePackets(an_decoder_t &an_decoder, const int &bytes_received);

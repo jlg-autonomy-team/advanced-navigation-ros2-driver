@@ -73,3 +73,17 @@ adnav_node:
     # time and the driver doesn't currently surface Acknowledge failures for
     # deviceSetup()'s fire-and-forget config calls.
     packet_timer_period: 5000
+
+    # ANPP 196: disabled by default for single-antenna installations. Set enabled
+    # only after verifying the physical primary/secondary antenna relationship.
+    dual_antenna_configuration_enabled: false
+    dual_antenna_automatic_offset_enabled: true
+    dual_antenna_automatic_offset_orientation: "primary_front_secondary_rear"
+    dual_antenna_manual_offset: [0.0, 0.0, 0.0]
+    dual_antenna_configuration_permanent: true
+
+    # ANPP 185 antenna lever arm in device/body FRD metres. Disabled unless the
+    # measured primary antenna offset should be sent at startup.
+    gnss_antenna_offset: [0.0, 0.0, 0.0]
+    gnss_antenna_offset_configuration_enabled: false
+    gnss_antenna_offset_configuration_permanent: false

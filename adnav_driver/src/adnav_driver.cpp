@@ -584,6 +584,16 @@ void Driver::createServices() {
 		rmw_qos_profile_services_default,
 		service_group_);
 
+	installation_alignment_srv_ =
+		this->create_service<adnav_interfaces::srv::InstallationAlignment>(
+			(node_name_ + "/installation_alignment"),
+			std::bind(
+				&Driver::srvInstallationAlignment,
+				this,
+				std::placeholders::_1,
+				std::placeholders::_2),
+			rmw_qos_profile_services_default,
+			service_group_);
 }
 
 
@@ -614,6 +624,30 @@ void Driver::deviceSetup() {
 	AcknowledgeIdentity periods_request{};
 	if (sendPacketPeriods(packet_periods, true, true, periods_request)) {
 		pumpAndLogAcknowledge("Packet Periods", periods_request);
+	}
+
+	if (dual_antenna_configuration_enabled_) {
+		AcknowledgeIdentity dual_antenna_request{};
+		if (sendDualAntennaConfiguration(
+				dual_antenna_automatic_offset_enabled_,
+				dual_antenna_automatic_offset_orientation_,
+				dual_antenna_manual_offset_,
+				dual_antenna_configuration_permanent_,
+				dual_antenna_request)) {
+			pumpAndLogAcknowledge(
+				"Dual Antenna Configuration", dual_antenna_request);
+		}
+	}
+
+	if (gnss_antenna_offset_configuration_enabled_) {
+		AcknowledgeIdentity alignment_request{};
+		if (sendInstallationAlignment(
+				0.0, 0.0, gnss_antenna_offset_configuration_permanent_,
+				alignment_request)) {
+			pumpAndLogAcknowledge(
+				"GNSS Antenna Offset (Installation Alignment)",
+				alignment_request);
+		}
 	}
 }
 
@@ -865,6 +899,81 @@ void Driver::setupParams() {
 		this->set_parameter(rclcpp::Parameter("packet_timer_period", DEFAULT_PACKET_TIMER_PERIOD));
 		packet_timer_period_ = DEFAULT_PACKET_TIMER_PERIOD;
 	}
+
+	dual_antenna_configuration_enabled_ =
+		this->declare_parameter<bool>("dual_antenna_configuration_enabled", false);
+	dual_antenna_automatic_offset_enabled_ =
+		this->declare_parameter<bool>("dual_antenna_automatic_offset_enabled", true);
+	const std::string automatic_orientation =
+		this->declare_parameter<std::string>(
+			"dual_antenna_automatic_offset_orientation",
+			"primary_front_secondary_rear");
+	if (automatic_orientation == "primary_front_secondary_rear") {
+		dual_antenna_automatic_offset_orientation_ =
+			dual_antenna_automatic_offset_primary_front_secondary_rear;
+	} else if (automatic_orientation == "primary_rear_secondary_front") {
+		dual_antenna_automatic_offset_orientation_ =
+			dual_antenna_automatic_offset_primary_rear_secondary_front;
+	} else if (automatic_orientation == "primary_right_secondary_left") {
+		dual_antenna_automatic_offset_orientation_ =
+			dual_antenna_automatic_offset_primary_right_secondary_left;
+	} else if (automatic_orientation == "primary_left_secondary_right") {
+		dual_antenna_automatic_offset_orientation_ =
+			dual_antenna_automatic_offset_primary_left_secondary_right;
+	} else {
+		RCLCPP_ERROR(
+			this->get_logger(),
+			"Invalid dual_antenna_automatic_offset_orientation '%s'; "
+			"using primary_front_secondary_rear.",
+			automatic_orientation.c_str());
+	}
+
+	const auto valid_float_vector = [](const std::vector<double>& values) {
+		return values.size() == 3 &&
+			std::all_of(values.begin(), values.end(), [](double value) {
+				return std::isfinite(value) &&
+					std::abs(value) <= std::numeric_limits<float>::max();
+			});
+	};
+	const auto manual_offset = this->declare_parameter<std::vector<double>>(
+		"dual_antenna_manual_offset", std::vector<double>{0.0, 0.0, 0.0});
+	if (!valid_float_vector(manual_offset)) {
+		RCLCPP_ERROR(
+			this->get_logger(),
+			"Invalid dual_antenna_manual_offset; expected three finite float values. "
+			"Disabling dual antenna configuration.");
+		dual_antenna_configuration_enabled_ = false;
+	} else {
+		for (std::size_t index = 0; index < manual_offset.size(); ++index) {
+			dual_antenna_manual_offset_[index] =
+				static_cast<float>(manual_offset[index]);
+		}
+	}
+	dual_antenna_configuration_permanent_ =
+		this->declare_parameter<bool>(
+			"dual_antenna_configuration_permanent", true);
+
+	const auto antenna_offset = this->declare_parameter<std::vector<double>>(
+		"gnss_antenna_offset", std::vector<double>{0.0, 0.0, 0.0});
+	const bool valid_antenna_offset = valid_float_vector(antenna_offset);
+	if (!valid_antenna_offset) {
+		RCLCPP_ERROR(
+			this->get_logger(),
+			"Invalid gnss_antenna_offset; expected three finite float values.");
+	} else {
+		for (std::size_t index = 0; index < antenna_offset.size(); ++index) {
+			gnss_antenna_offset_[index] = static_cast<float>(antenna_offset[index]);
+		}
+	}
+	gnss_antenna_offset_configuration_enabled_ =
+		this->declare_parameter<bool>(
+			"gnss_antenna_offset_configuration_enabled", false);
+	if (!valid_antenna_offset) {
+		gnss_antenna_offset_configuration_enabled_ = false;
+	}
+	gnss_antenna_offset_configuration_permanent_ =
+		this->declare_parameter<bool>(
+			"gnss_antenna_offset_configuration_permanent", false);
 
 	// IP Address - Read only
 	rcl_interfaces::msg::ParameterDescriptor ip_address_description = rcl_interfaces::msg::ParameterDescriptor();
@@ -1303,6 +1412,21 @@ void Driver::srvNtrip(const std::shared_ptr<adnav_interfaces::srv::Ntrip::Reques
 	if(ntrip_state_.en == true) response->reason = std::string("Successfuly enabled NTRIP client.");
 	else response->reason = std::string("Successfully disabled NTRIP client.");
 
+}
+
+void Driver::srvInstallationAlignment(
+		const std::shared_ptr<
+			adnav_interfaces::srv::InstallationAlignment::Request> request,
+		std::shared_ptr<
+			adnav_interfaces::srv::InstallationAlignment::Response> response) {
+	response->acknowledgement = SendInstallationAlignment(
+		request->roll, request->pitch, request->permanent);
+	RCLCPP_INFO(
+		this->get_logger(),
+		"Installation Alignment acknowledgement: ID=%u CRC=%u result=%u.",
+		static_cast<unsigned int>(response->acknowledgement.id),
+		static_cast<unsigned int>(response->acknowledgement.crc),
+		static_cast<unsigned int>(response->acknowledgement.result));
 }
 
 //~~~~~~ Parameter Functions
@@ -2000,6 +2124,68 @@ adnav_interfaces::msg::RawAcknowledge Driver::SendPacketPeriods(
 		return failure;
 	}
 	return AcknowledgeHandler(expected);
+}
+
+bool Driver::sendInstallationAlignment(
+    double roll, double pitch, bool permanent,
+    AcknowledgeIdentity& expected) {
+	if (!std::isfinite(roll) || !std::isfinite(pitch)) {
+		RCLCPP_ERROR(this->get_logger(),
+			"Cannot send Installation Alignment with non-finite roll/pitch.");
+		return false;
+	}
+
+	installation_alignment_packet_t alignment{};
+	alignment.permanent = permanent;
+	for (std::size_t index = 0; index < gnss_antenna_offset_.size(); ++index) {
+		alignment.gnss_antenna_offset[index] = gnss_antenna_offset_[index];
+	}
+
+	const float cr = static_cast<float>(std::cos(roll));
+	const float sr = static_cast<float>(std::sin(roll));
+	const float cp = static_cast<float>(std::cos(pitch));
+	const float sp = static_cast<float>(std::sin(pitch));
+	alignment.alignment_dcm[0][0] = cp;
+	alignment.alignment_dcm[0][1] = sp * sr;
+	alignment.alignment_dcm[0][2] = sp * cr;
+	alignment.alignment_dcm[1][0] = 0.0f;
+	alignment.alignment_dcm[1][1] = cr;
+	alignment.alignment_dcm[1][2] = -sr;
+	alignment.alignment_dcm[2][0] = -sp;
+	alignment.alignment_dcm[2][1] = cp * sr;
+	alignment.alignment_dcm[2][2] = cp * cr;
+
+	return encodeAndSend(
+		encode_installation_alignment_packet(&alignment), &expected);
+}
+
+adnav_interfaces::msg::RawAcknowledge Driver::SendInstallationAlignment(
+    double roll, double pitch, bool permanent) {
+	std::lock_guard<std::mutex> request_lock(acknowledge_request_mutex_);
+	AcknowledgeIdentity expected{};
+	if (!sendInstallationAlignment(roll, pitch, permanent, expected)) {
+		adnav_interfaces::msg::RawAcknowledge failure;
+		failure.result = 1;
+		return failure;
+	}
+	return AcknowledgeHandler(expected);
+}
+
+bool Driver::sendDualAntennaConfiguration(
+    bool automatic_offset_enabled, uint8_t automatic_offset_orientation,
+    const std::array<float, 3>& manual_offset, bool permanent,
+    AcknowledgeIdentity& expected) {
+	dual_antenna_configuration_packet_t configuration{};
+	configuration.permanent = permanent;
+	configuration.options.b.automatic_offset_enabled =
+		automatic_offset_enabled;
+	configuration.automatic_offset_orientation =
+		automatic_offset_orientation;
+	for (std::size_t index = 0; index < manual_offset.size(); ++index) {
+		configuration.manual_offset[index] = manual_offset[index];
+	}
+	return encodeAndSend(
+		encode_dual_antenna_configuration_packet(&configuration), &expected);
 }
 
 //~~~~~~ Decoders
