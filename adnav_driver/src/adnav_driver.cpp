@@ -64,8 +64,6 @@ bool standardDeviationToVariance(double standard_deviation, double &variance) {
  */
 Driver::Driver() : rclcpp::Node("adnav_driver") {
   an_decoder_initialise(&receive_decoder_);
-  // Set default values
-  memset(&acknowledge_packet_, -1, sizeof(acknowledge_packet_));
 
   // ~~~~~~~~~~ Create the callback groups
   // Callback group only for reading ANPP Packets
@@ -365,9 +363,17 @@ void Driver::createSubscriptions() {
 void Driver::wheelOdomCallback(const nav_msgs::msg::Odometry::SharedPtr msg) {
   const rclcpp::Time stamp(msg->header.stamp, this->get_clock()->get_clock_type());
   const rclcpp::Time now = this->get_clock()->now();
+  const double speed = msg->twist.twist.linear.x;
+  if (!isValidWheelSample(
+          speed, stamp.nanoseconds(), last_wheel_stamp_.nanoseconds(),
+          have_last_wheel_stamp_)) {
+    RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 5000,
+        "Ignoring wheel odometry sample with invalid speed or timestamp.");
+    return;
+  }
   const double delay = std::max(0.0, (now - stamp).seconds());
 
-  const double speed = msg->twist.twist.linear.x;
   if (have_last_wheel_stamp_ && stamp > last_wheel_stamp_) {
     wheel_distance_m_ += std::abs(speed) * (stamp - last_wheel_stamp_).seconds();
   }
@@ -578,15 +584,6 @@ void Driver::createServices() {
 		rmw_qos_profile_services_default,
 		service_group_);
 
-	installation_alignment_srv_ = this->create_service<adnav_interfaces::srv::InstallationAlignment>(
-		(node_name_ + "/installation_alignment"),
-		std::bind(
-			&Driver::srvInstallationAlignment,
-			this,
-			std::placeholders::_1,
-			std::placeholders::_2),
-		rmw_qos_profile_services_default,
-		service_group_);
 }
 
 
@@ -600,16 +597,10 @@ void Driver::deviceSetup() {
 	RCLCPP_INFO(this->get_logger(), "Sending requested configuration to device:");
 
 	// Create and send a Packet Timer Period Packet.
-	acknowledge_recieve_ = true; // Since we are not waiting for device acknowledgement at startup
-	(void)SendPacketTimer(packet_timer_period_); // Will overwrite acknowledge_receive_ to false
-	// ADV-153: SendPacketTimer()'s built-in AcknowledgeHandler() wait is a no-op this early in the
-	// constructor - nothing decodes incoming bytes until the executor starts spinning
-	// read_timer_'s callback, well after this function returns - so it always instantly returned
-	// stale/meaningless data. Confirmed on real hardware: this bench unit's
-	// packet_timer_period=1000 was silently REJECTED (Acknowledge result=3/failure_range) for
-	// most of a session before anyone noticed, purely because nothing ever checked. Manually pump
-	// a short, bounded read/decode loop here instead to actually catch and log the real result.
-	pumpAndLogAcknowledge("Packet Timer Period", packet_id_packet_timer_period);
+	AcknowledgeIdentity timer_request{};
+	if (sendPacketTimer(packet_timer_period_, true, true, timer_request)) {
+		pumpAndLogAcknowledge("Packet Timer Period", timer_request);
+	}
 
 	// Create and fill a periods format.
 	std::vector<adnav_interfaces::msg::PacketPeriod> packet_periods;
@@ -620,10 +611,10 @@ void Driver::deviceSetup() {
 		packet_periods.push_back(period);
 	}
 
-	// Since we are not waiting for device acknowledgement at startup
-	acknowledge_recieve_ = true;
-	(void)SendPacketPeriods(packet_periods); // Will overwrite acknowledge_receive_ to false.
-	pumpAndLogAcknowledge("Packet Periods", packet_id_packet_periods);
+	AcknowledgeIdentity periods_request{};
+	if (sendPacketPeriods(packet_periods, true, true, periods_request)) {
+		pumpAndLogAcknowledge("Packet Periods", periods_request);
+	}
 }
 
 /**
@@ -637,35 +628,45 @@ void Driver::deviceSetup() {
  * so the check-and-log logic here doesn't have to duplicate any ANPP parsing.
  *
  * @param label human-readable name of the config just sent, for the log message.
- * @param expected_acknowledged_packet_id ANPP packet ID of the config, used to match a late Acknowledge Packet.
+ * @param expected encoded request identity echoed by the Acknowledge Packet.
  */
-void Driver::pumpAndLogAcknowledge(const std::string& label, uint8_t expected_acknowledged_packet_id) {
+void Driver::pumpAndLogAcknowledge(const std::string& label,
+                                   const AcknowledgeIdentity& expected) {
 	auto &an_decoder = receive_decoder_;
-	acknowledge_recieve_ = false;
+	acknowledge_packet_t acknowledgement{};
+	bool received = takeAcknowledgement(expected, acknowledgement);
 
 	const auto start = std::chrono::steady_clock::now();
-	while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(500)) {
+	while (!received &&
+	       std::chrono::steady_clock::now() - start < std::chrono::milliseconds(500)) {
 		int bytes_received = communicator_->read(an_decoder_pointer(&an_decoder), an_decoder_size(&an_decoder));
 		if (bytes_received > 0) {
 			decodePackets(an_decoder, bytes_received);
-			if (acknowledge_recieve_) {
-				break;
-			}
 		} else {
 			std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		}
+		received = takeAcknowledgement(expected, acknowledgement);
 	}
 
-	if (!acknowledge_recieve_) {
-		{
-			std::unique_lock<std::mutex> lock(acknowledge_mutex_);
-			startup_acknowledges_awaiting_late_reply_[expected_acknowledged_packet_id] = label;
+	if (!received) {
+		std::unique_lock<std::mutex> lock(acknowledge_mutex_);
+		auto matched = received_acknowledgements_.find(expected);
+		if (matched != received_acknowledgements_.end()) {
+			acknowledgement = matched->second;
+			received_acknowledgements_.erase(matched);
+			pending_acknowledgements_.erase(expected);
+			received = true;
+		} else {
+			startup_acknowledgements_awaiting_late_reply_[expected] = label;
 		}
+	}
+
+	if (!received) {
 		RCLCPP_WARN(this->get_logger(), "%s: no Acknowledge Packet received within 500ms of sending. "
 			"The driver will log its result if it arrives later.", label.c_str());
 		return;
 	}
-	if (acknowledge_packet_.acknowledge_result == acknowledge_success) {
+	if (acknowledgement.acknowledge_result == acknowledge_success) {
 		RCLCPP_INFO(this->get_logger(), "%s: accepted by device.", label.c_str());
 	} else {
 		RCLCPP_ERROR(this->get_logger(),
@@ -673,7 +674,7 @@ void Driver::pumpAndLogAcknowledge(const std::string& label, uint8_t expected_ac
 			"ins_packets.h, e.g. 3=failure_range means a requested value is out of range for this "
 			"specific unit even if within the generic ANPP-documented bounds). The device is still "
 			"running its previous, last-successfully-accepted configuration.",
-			label.c_str(), acknowledge_packet_.acknowledge_result);
+			label.c_str(), acknowledgement.acknowledge_result);
 	}
 }
 
@@ -985,6 +986,15 @@ void Driver::stampHeader(std_msgs::msg::Header &header,
   header.frame_id = frame_id_;
 }
 
+void Driver::stampImuMessage(const rclcpp::Time &receipt) {
+  if (have_packet20_stamp_) {
+    imu_msg_.header.stamp = latest_packet20_stamp_;
+    imu_msg_.header.frame_id = frame_id_;
+    return;
+  }
+  stampHeader(imu_msg_.header, receipt);
+}
+
 void Driver::markUpdate(uint32_t update) { pending_updates_ |= update; }
 
 /**
@@ -1041,22 +1051,21 @@ void Driver::publishTimerCallback() {
         }
         if (updates & kPacket39Update) {
           euler_orientation_pub_->publish(euler_orientation_msg_);
-          imu_pub_->publish(imu_msg_);
         }
         if (updates & kPacket40Update) {
           quaternion_orientation_pub_->publish(quaternion_orientation_msg_);
         }
         if (updates & kPacket42Update) {
           angular_velocity_pub_->publish(angular_velocity_msg_);
-          if (have_euler_orientation_) {
-            imu_pub_->publish(imu_msg_);
-          }
         }
         if (updates & kPacket43Update) {
           angular_acceleration_pub_->publish(angular_acceleration_msg_);
         }
         if (updates & kPacket51Update) {
           odometer_state_pub_->publish(odometer_state_msg_);
+        }
+        if (shouldPublishImu(updates, have_euler_orientation_)) {
+          imu_pub_->publish(imu_msg_);
         }
 
         RCLCPP_DEBUG(this->get_logger(), "Published updates 0x%08x (cycle %d)",
@@ -1104,11 +1113,8 @@ void Driver::RestartReader() {
 void Driver::srvPacketPeriods(const std::shared_ptr<adnav_interfaces::srv::PacketPeriods::Request> request,
 		std::shared_ptr<adnav_interfaces::srv::PacketPeriods::Response> response) {
 
-	// Send Config to device
-	SendPacketPeriods(request->periods, request->clear_existing_periods);
-
-	// Await the response
-	response->acknowledgement = AcknowledgeHandler();
+	response->acknowledgement =
+	    SendPacketPeriods(request->periods, request->clear_existing_periods);
 
 	// notify of result.
 	char buf[15];
@@ -1126,11 +1132,9 @@ void Driver::srvPacketPeriods(const std::shared_ptr<adnav_interfaces::srv::Packe
 void Driver::srvPacketTimerPeriod(const std::shared_ptr<adnav_interfaces::srv::PacketTimerPeriod::Request> request,
 		std::shared_ptr<adnav_interfaces::srv::PacketTimerPeriod::Response> response) {
 
-	// Send config to device.
-	SendPacketTimer(request->packet_timer_period, request->utc_synchronisation, request->permanent);
-
-	// Await the response.
-	response->acknowledgement = AcknowledgeHandler();
+	response->acknowledgement = SendPacketTimer(
+	    request->packet_timer_period, request->utc_synchronisation,
+	    request->permanent);
 
 	// notify of result.
 	char buf[15];
@@ -1299,30 +1303,6 @@ void Driver::srvNtrip(const std::shared_ptr<adnav_interfaces::srv::Ntrip::Reques
 	if(ntrip_state_.en == true) response->reason = std::string("Successfuly enabled NTRIP client.");
 	else response->reason = std::string("Successfully disabled NTRIP client.");
 
-}
-
-/**
- * @brief Service to request a new Installation Alignment (ANPP 185) be sent to the device -
- * a fixed roll/pitch offset correcting for the sensor's physical mounting tilt (yaw offset is
- * always sent as 0 - see InstallationAlignment.srv for the full rationale).
- *
- * @param request Const shared pointer to an InstallationAlignment Request msg.
- * @param response Shared pointer to an InstallationAlignment Response.
- */
-void Driver::srvInstallationAlignment(
-		const std::shared_ptr<adnav_interfaces::srv::InstallationAlignment::Request> request,
-		std::shared_ptr<adnav_interfaces::srv::InstallationAlignment::Response> response) {
-
-	RCLCPP_INFO(this->get_logger(),
-		"Installation Alignment Service Called:\n\tRoll: %f\n\tPitch: %f\n\tPermanent: %d",
-		request->roll, request->pitch, request->permanent);
-
-	response->acknowledgement = SendInstallationAlignment(request->roll, request->pitch, request->permanent);
-
-	char buf[15];
-	snprintf(buf, sizeof(buf)/sizeof(buf[0]), "%s%d%s", "Failure: ", response->acknowledgement.result, "\n");
-	RCLCPP_INFO(this->get_logger(), "Received Update acknowledgement:\nID: %d\tCRC: %d\nOutcome: %s", response->acknowledgement.id,
-            response->acknowledgement.crc, (response->acknowledgement.result == 0) ? "Success\n":buf);
 }
 
 //~~~~~~ Parameter Functions
@@ -1815,19 +1795,45 @@ void Driver::NtripReceiveFunction(const char* buffer, int size) {
  *
  * @param an_packet a pointer to an an_packet_t object which will be encoded and send to the device
  */
-void Driver::encodeAndSend(an_packet_t* an_packet) {
+bool Driver::encodeAndSend(
+    an_packet_t* an_packet,
+    AcknowledgeIdentity* expected_acknowledgement) {
+	if (an_packet == nullptr) {
+		RCLCPP_ERROR(this->get_logger(), "Failed to encode ANPP packet");
+		return false;
+	}
 	an_packet_encode(an_packet);
+	if (expected_acknowledgement != nullptr) {
+		*expected_acknowledgement = {
+		    an_packet->id, static_cast<uint16_t>(an_packet_crc(an_packet))};
+		std::unique_lock<std::mutex> lock(acknowledge_mutex_);
+		pending_acknowledgements_.insert(*expected_acknowledgement);
+		received_acknowledgements_.erase(*expected_acknowledgement);
+		startup_acknowledgements_awaiting_late_reply_.erase(
+		    *expected_acknowledgement);
+	}
 	// Send encoded packet through the selected communication medium
 	const auto packet_size = an_packet_size(an_packet);
+	bool complete_write = false;
 	{
 		std::lock_guard<std::mutex> lock(communicator_write_mutex_);
 		const int bytes_written = communicator_->write(an_packet_pointer(an_packet), packet_size);
 		if (bytes_written < 0 || static_cast<std::size_t>(bytes_written) != packet_size) {
 			RCLCPP_ERROR(this->get_logger(), "Failed to write a complete ANPP packet");
+		} else {
+			complete_write = true;
 		}
+	}
+	if (!complete_write && expected_acknowledgement != nullptr) {
+		std::unique_lock<std::mutex> lock(acknowledge_mutex_);
+		pending_acknowledgements_.erase(*expected_acknowledgement);
+		received_acknowledgements_.erase(*expected_acknowledgement);
+		startup_acknowledgements_awaiting_late_reply_.erase(
+		    *expected_acknowledgement);
 	}
 	// Free the packet to avoid memory leaks
 	an_packet_free(&an_packet);
+	return complete_write;
 }
 
 /**
@@ -1838,29 +1844,62 @@ void Driver::encodeAndSend(an_packet_t* an_packet) {
  *
  * @return Raw Acknowledge Message
  */
-adnav_interfaces::msg::RawAcknowledge Driver::AcknowledgeHandler() {
+adnav_interfaces::msg::RawAcknowledge Driver::AcknowledgeHandler(
+    const AcknowledgeIdentity& expected) {
 	// make acknowledgement data structure
 	adnav_interfaces::msg::RawAcknowledge msg;
 
 	// Wait for an acknowledge packet to be received.
 	std::unique_lock<std::mutex> lock(acknowledge_mutex_);
-	if(!acknowledge_recieve_) {
-		if(srv_cv_.wait_for(lock, std::chrono::seconds(DEFAULT_TIMEOUT)) == std::cv_status::timeout) {
-			RCLCPP_ERROR(this->get_logger(), "acknowledgement Timeout");
-			msg.result++; // make error condition
-			return msg;
-		}
+	const bool received = srv_cv_.wait_for(
+	    lock, std::chrono::seconds(DEFAULT_TIMEOUT), [&] {
+		    return received_acknowledgements_.find(expected) !=
+		           received_acknowledgements_.end();
+	    });
+	if (!received) {
+		pending_acknowledgements_.erase(expected);
+		startup_acknowledgements_awaiting_late_reply_.erase(expected);
+		RCLCPP_ERROR(this->get_logger(),
+		             "Acknowledgement timeout for packet ID %u CRC %u",
+		             static_cast<unsigned int>(expected.packet_id),
+		             static_cast<unsigned int>(expected.packet_crc));
+		msg.result = 1;
+		return msg;
 	}
 
-	// acknowledge_packet_
-	msg.id  = acknowledge_packet_.packet_id;
-	msg.crc = acknowledge_packet_.packet_crc;
-	msg.result = acknowledge_packet_.acknowledge_result;
-
-	// reset condition variable.
-	acknowledge_recieve_ = false;
+	const auto acknowledgement = received_acknowledgements_.find(expected);
+	if (acknowledgement == received_acknowledgements_.end()) {
+		pending_acknowledgements_.erase(expected);
+		startup_acknowledgements_awaiting_late_reply_.erase(expected);
+		RCLCPP_ERROR(this->get_logger(),
+		             "Acknowledgement state missing for packet ID %u CRC %u",
+		             static_cast<unsigned int>(expected.packet_id),
+		             static_cast<unsigned int>(expected.packet_crc));
+		msg.result = 1;
+		return msg;
+	}
+	msg.id = acknowledgement->second.packet_id;
+	msg.crc = acknowledgement->second.packet_crc;
+	msg.result = acknowledgement->second.acknowledge_result;
+	received_acknowledgements_.erase(acknowledgement);
+	pending_acknowledgements_.erase(expected);
+	startup_acknowledgements_awaiting_late_reply_.erase(expected);
 
 	return msg;
+}
+
+bool Driver::takeAcknowledgement(const AcknowledgeIdentity& expected,
+                                 acknowledge_packet_t& acknowledgement) {
+	std::unique_lock<std::mutex> lock(acknowledge_mutex_);
+	auto matched = received_acknowledgements_.find(expected);
+	if (matched == received_acknowledgements_.end()) {
+		return false;
+	}
+	acknowledgement = matched->second;
+	received_acknowledgements_.erase(matched);
+	pending_acknowledgements_.erase(expected);
+	startup_acknowledgements_awaiting_late_reply_.erase(expected);
+	return true;
 }
 
 /**
@@ -1871,7 +1910,8 @@ adnav_interfaces::msg::RawAcknowledge Driver::AcknowledgeHandler() {
  * @param permanent Is this a permanent change. True by default.
  * @return acknowledgement Message
  */
-adnav_interfaces::msg::RawAcknowledge Driver::SendPacketTimer(int packet_timer_period, bool utc_sync, bool permanent) {
+bool Driver::sendPacketTimer(int packet_timer_period, bool utc_sync,
+                             bool permanent, AcknowledgeIdentity& expected) {
 	RCLCPP_DEBUG_STREAM(this->get_logger(), "Incoming Packet Timer Request:\nUTC Sync: " <<
 		(utc_sync ? "True\n":"False\n") <<
 		"\tPermanent: " << (permanent ? "True\n":"False\n") <<
@@ -1892,10 +1932,19 @@ adnav_interfaces::msg::RawAcknowledge Driver::SendPacketTimer(int packet_timer_p
 	// Send the packet.
 	RCLCPP_INFO(this->get_logger(), "Sending Packet Timer Request to device.");
 	an_packet = encode_packet_timer_period_packet(&packet_timer_period_packet);
-	encodeAndSend(an_packet);
+	return encodeAndSend(an_packet, &expected);
+}
 
-	// Return the acknowledgement result.
-	return AcknowledgeHandler();
+adnav_interfaces::msg::RawAcknowledge Driver::SendPacketTimer(
+    int packet_timer_period, bool utc_sync, bool permanent) {
+	std::lock_guard<std::mutex> request_lock(acknowledge_request_mutex_);
+	AcknowledgeIdentity expected{};
+	if (!sendPacketTimer(packet_timer_period, utc_sync, permanent, expected)) {
+		adnav_interfaces::msg::RawAcknowledge failure;
+		failure.result = 1;
+		return failure;
+	}
+	return AcknowledgeHandler(expected);
 }
 
 /**
@@ -1906,8 +1955,9 @@ adnav_interfaces::msg::RawAcknowledge Driver::SendPacketTimer(int packet_timer_p
  * @param permanent Boolean value for overwriting configuration memory. Default = True.
  * @return acknowledgement Message
  */
-adnav_interfaces::msg::RawAcknowledge Driver::SendPacketPeriods(const std::vector<adnav_interfaces::msg::PacketPeriod>& periods,
-	bool clear_existing, bool permanent) {
+bool Driver::sendPacketPeriods(
+    const std::vector<adnav_interfaces::msg::PacketPeriod>& periods,
+    bool clear_existing, bool permanent, AcknowledgeIdentity& expected) {
 	std::stringstream ss;
 	ss << "incoming Packet Request:\nClear: " << (clear_existing ? "True\n":"False\n") <<
 		"Permanent: " << (permanent ? "True\n":"False\n") <<
@@ -1936,57 +1986,20 @@ adnav_interfaces::msg::RawAcknowledge Driver::SendPacketPeriods(const std::vecto
 
 	RCLCPP_INFO(this->get_logger(), "Sending Packet Periods Request to device.");
 	an_packet = encode_packet_periods_packet(&packet_periods_packet);
-	encodeAndSend(an_packet);
-
-	return AcknowledgeHandler();
+	return encodeAndSend(an_packet, &expected);
 }
 
-/**
- * @brief Function to send an Installation Alignment Packet (ANPP 185) to the device and await
- * the acknowledgement.
- *
- * ADV-153: only ever sets a roll/pitch offset (yaw offset always 0) - see
- * an-ros-common/srv/InstallationAlignment.srv for the full rationale. The alignment DCM is built
- * from roll/pitch only, using the standard aerospace R = Rz(0) * Ry(pitch) * Rx(roll) convention.
- * GNSS antenna/odometer/external-data offsets are not currently configurable through this
- * service and are sent as all-zero (matches the device's own un-configured default).
- *
- * @param roll Roll offset in radians (rotation about the vehicle's forward/X axis).
- * @param pitch Pitch offset in radians (rotation about the vehicle's left/Y axis).
- * @param permanent Boolean value for overwriting configuration memory. Default = True.
- * @return acknowledgement Message
- */
-adnav_interfaces::msg::RawAcknowledge Driver::SendInstallationAlignment(double roll, double pitch, bool permanent) {
-	RCLCPP_INFO(this->get_logger(),
-		"Sending Installation Alignment Request to device (roll=%f, pitch=%f, permanent=%d).",
-		roll, pitch, permanent);
-
-	installation_alignment_packet_t installation_alignment_packet;
-	an_packet_t *an_packet;
-
-	memset(&installation_alignment_packet, 0, sizeof(installation_alignment_packet));
-	installation_alignment_packet.permanent = permanent;
-
-	const float cr = static_cast<float>(cos(roll));
-	const float sr = static_cast<float>(sin(roll));
-	const float cp = static_cast<float>(cos(pitch));
-	const float sp = static_cast<float>(sin(pitch));
-
-	// R = Rz(0) * Ry(pitch) * Rx(roll)
-	installation_alignment_packet.alignment_dcm[0][0] = cp;
-	installation_alignment_packet.alignment_dcm[0][1] = sp * sr;
-	installation_alignment_packet.alignment_dcm[0][2] = sp * cr;
-	installation_alignment_packet.alignment_dcm[1][0] = 0.0f;
-	installation_alignment_packet.alignment_dcm[1][1] = cr;
-	installation_alignment_packet.alignment_dcm[1][2] = -sr;
-	installation_alignment_packet.alignment_dcm[2][0] = -sp;
-	installation_alignment_packet.alignment_dcm[2][1] = cp * sr;
-	installation_alignment_packet.alignment_dcm[2][2] = cp * cr;
-
-	an_packet = encode_installation_alignment_packet(&installation_alignment_packet);
-	encodeAndSend(an_packet);
-
-	return AcknowledgeHandler();
+adnav_interfaces::msg::RawAcknowledge Driver::SendPacketPeriods(
+    const std::vector<adnav_interfaces::msg::PacketPeriod>& periods,
+    bool clear_existing, bool permanent) {
+	std::lock_guard<std::mutex> request_lock(acknowledge_request_mutex_);
+	AcknowledgeIdentity expected{};
+	if (!sendPacketPeriods(periods, clear_existing, permanent, expected)) {
+		adnav_interfaces::msg::RawAcknowledge failure;
+		failure.result = 1;
+		return failure;
+	}
+	return AcknowledgeHandler(expected);
 }
 
 //~~~~~~ Decoders
@@ -2106,22 +2119,33 @@ void Driver::decodePackets(an_decoder_t &an_decoder, const int &bytes) {
  * @param an_packet pointer to a an_packet_t object from which to decode the information.
  */
 void Driver::acknowledgeDecoder(an_packet_t* an_packet) {
-	// worker thread gets lock
-	std::unique_lock<std::mutex> lock(acknowledge_mutex_);
-
-	// Decode packet and warn if error.
-	if(decode_acknowledge_packet(&acknowledge_packet_, an_packet))
-	 {
+	acknowledge_packet_t acknowledgement{};
+	if (decode_acknowledge_packet(&acknowledgement, an_packet) != 0) {
 		RCLCPP_WARN(this->get_logger(), "Error decoding Acknowledge Packet");
+		return;
 	}
 
 	RCLCPP_DEBUG(this->get_logger(), "acknowledgement received.\nID: %d\nResult: %d\n",
-		acknowledge_packet_.packet_id, acknowledge_packet_.acknowledge_result);
+		acknowledgement.packet_id, acknowledgement.acknowledge_result);
 
-	// Report the result of a startup config whose Acknowledge Packet missed the startup wait.
-	auto late_reply = startup_acknowledges_awaiting_late_reply_.find(acknowledge_packet_.packet_id);
-	if (late_reply != startup_acknowledges_awaiting_late_reply_.end()) {
-		if (acknowledge_packet_.acknowledge_result == acknowledge_success) {
+	const AcknowledgeIdentity identity{acknowledgement.packet_id,
+	                                   acknowledgement.packet_crc};
+	std::unique_lock<std::mutex> lock(acknowledge_mutex_);
+	auto pending = pending_acknowledgements_.find(identity);
+	if (pending == pending_acknowledgements_.end() ||
+	    !acknowledgementMatches(*pending, acknowledgement)) {
+		RCLCPP_DEBUG(this->get_logger(),
+		             "Ignoring unmatched Acknowledge Packet (ID: %u, CRC: %u)",
+		             static_cast<unsigned int>(acknowledgement.packet_id),
+		             static_cast<unsigned int>(acknowledgement.packet_crc));
+		return;
+	}
+
+	// Report a startup config whose matching reply arrived after its wait.
+	auto late_reply =
+	    startup_acknowledgements_awaiting_late_reply_.find(identity);
+	if (late_reply != startup_acknowledgements_awaiting_late_reply_.end()) {
+		if (acknowledgement.acknowledge_result == acknowledge_success) {
 			RCLCPP_INFO(this->get_logger(),
 				"%s: Acknowledge Packet arrived after the startup wait and was accepted by device.",
 				late_reply->second.c_str());
@@ -2129,16 +2153,16 @@ void Driver::acknowledgeDecoder(an_packet_t* an_packet) {
 			RCLCPP_ERROR(this->get_logger(),
 				"%s: Acknowledge Packet arrived after the startup wait and was REJECTED by device "
 				"(Acknowledge result=%d - see acknowledge_result_e in ins_packets.h).",
-				late_reply->second.c_str(), acknowledge_packet_.acknowledge_result);
+				late_reply->second.c_str(), acknowledgement.acknowledge_result);
 		}
-		startup_acknowledges_awaiting_late_reply_.erase(late_reply);
+		startup_acknowledgements_awaiting_late_reply_.erase(late_reply);
+		pending_acknowledgements_.erase(pending);
+		return;
 	}
 
-	// Set the acknowledgement received to true
-	acknowledge_recieve_ = true;
-
-	// Notify the service thread
-	srv_cv_.notify_one();
+	received_acknowledgements_[identity] = acknowledgement;
+	lock.unlock();
+	srv_cv_.notify_all();
 }
 
 /**
@@ -2181,8 +2205,23 @@ void Driver::systemStateRosDecoder(an_packet_t* an_packet) {
   }
 
   std::unique_lock<std::mutex> lock(messages_mutex_);
-  const auto stamp = packet20Time(packet, receipt);
+  const auto packet20_candidate = packet20Time(packet, receipt);
+  const int64_t previous_stamp = std::max(
+      rclcpp::Time(nav_fix_msg_.header.stamp,
+                   this->get_clock()->get_clock_type())
+          .nanoseconds(),
+      rclcpp::Time(imu_msg_.header.stamp,
+                   this->get_clock()->get_clock_type())
+          .nanoseconds());
+  const int64_t monotonic_stamp = monotonicStampNanoseconds(
+      packet20_candidate.nanoseconds(), previous_stamp);
+  const rclcpp::Time stamp(monotonic_stamp,
+                           this->get_clock()->get_clock_type());
   stampHeader(nav_fix_msg_.header, stamp);
+  latest_packet20_stamp_ = rclcpp::Time(
+      nav_fix_msg_.header.stamp, this->get_clock()->get_clock_type());
+  have_packet20_stamp_ = true;
+  stampImuMessage(receipt);
   switch (packet.filter_status.b.gnss_fix_type) {
   case gnss_fix_2d:
   case gnss_fix_3d:
@@ -2301,7 +2340,7 @@ void Driver::rawSensorsRosDecoder(an_packet_t* an_packet) {
   stampHeader(temp_msg_.header, stamp);
   temp_msg_.temperature = packet.pressure_temperature;
   if (have_euler_orientation_) {
-    stampHeader(imu_msg_.header, stamp);
+    stampImuMessage(stamp);
   }
   markUpdate(kPacket28Update);
 }
@@ -2547,7 +2586,7 @@ void Driver::eulerOrientationRosDecoder(an_packet_t* an_packet) {
     return;
   }
   orientation_.normalize();
-  imu_msg_.header = euler_orientation_msg_.header;
+  stampImuMessage(stamp);
   imu_msg_.orientation.x = orientation_.x();
   imu_msg_.orientation.y = orientation_.y();
   imu_msg_.orientation.z = orientation_.z();
@@ -2588,7 +2627,7 @@ void Driver::angularVelRosDecoder(an_packet_t* an_packet) {
   angular_velocity_msg_.angular_velocity.x = packet.angular_velocity[0];
   angular_velocity_msg_.angular_velocity.y = packet.angular_velocity[1];
   angular_velocity_msg_.angular_velocity.z = packet.angular_velocity[2];
-  stampHeader(imu_msg_.header, stamp);
+  stampImuMessage(stamp);
   imu_msg_.angular_velocity.x = packet.angular_velocity[0];
   imu_msg_.angular_velocity.y = -packet.angular_velocity[1];
   imu_msg_.angular_velocity.z = -packet.angular_velocity[2];

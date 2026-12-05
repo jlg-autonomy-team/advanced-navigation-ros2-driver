@@ -24,9 +24,9 @@
 
     # This is the minimum period for reading and publishing data.
     # Warning on some systems this is performance limited.  
-    # The configuration will be rejected if publissh_us < read_us
+    # The configuration will be rejected if publish_us < read_us
     # Units are in μs. 20000 = 50Hz | 1000 = 1000Hz etc.
-    publish_us: 33333  # Approximately 30 Hz to match the local EKF.
+    publish_us: 20000  # 50 Hz to match the local EKF.
     read_us: 5000      # 200 Hz polling; decoder retains packets split across reads.
 
     ################ Packet Parameters
@@ -43,7 +43,7 @@
     # e.g. Requesting Packet 20 with a period of 50 is [20,50]
     # ADV-153 Phase 3: full packet set for the odom pipeline, all at period=4 (50Hz with
     # packet_timer_period=5000 below, i.e. 1,000,000/(4*5000)). ROS publication coalesces
-    # these device updates into approximately 30 Hz callbacks.
+    # these device updates into approximately 50 Hz callbacks.
     # Packet 20 supplies the NavSatFix and twist inputs used by the bridge, and timestamps the
     # driver IMU message. Packet 25 supplies velocity standard deviations for /ins/twist. Packets
     # 34/35/36/38 (UTM/NED velocity/body velocity/body acceleration) are not requested: the bridge

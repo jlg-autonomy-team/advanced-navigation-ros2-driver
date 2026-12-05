@@ -1,12 +1,30 @@
 #ifndef ADNAV_DRIVER_PACKET_CONTRACT_HPP_
 #define ADNAV_DRIVER_PACKET_CONTRACT_HPP_
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include <ins_packets.h>
 
 namespace adnav {
+
+struct AcknowledgeIdentity {
+  uint8_t packet_id;
+  uint16_t packet_crc;
+
+  bool operator<(const AcknowledgeIdentity &other) const {
+    return packet_id < other.packet_id ||
+           (packet_id == other.packet_id && packet_crc < other.packet_crc);
+  }
+};
+
+inline bool acknowledgementMatches(const AcknowledgeIdentity &expected,
+                                   const acknowledge_packet_t &actual) {
+  return expected.packet_id == actual.packet_id &&
+         expected.packet_crc == actual.packet_crc;
+}
 
 constexpr uint32_t kPacket20Update = 1u << 0;
 constexpr uint32_t kPacket23Update = 1u << 1;
@@ -24,6 +42,21 @@ constexpr uint32_t kPacket40Update = 1u << 12;
 constexpr uint32_t kPacket42Update = 1u << 13;
 constexpr uint32_t kPacket43Update = 1u << 14;
 constexpr uint32_t kPacket51Update = 1u << 15;
+constexpr uint32_t kImuUpdate = kPacket39Update | kPacket42Update;
+
+inline bool isValidWheelSample(double speed, int64_t stamp_nanoseconds,
+                               int64_t previous_stamp_nanoseconds,
+                               bool have_previous_stamp) {
+  return std::isfinite(speed) &&
+         std::abs(speed) <= std::numeric_limits<float>::max() &&
+         stamp_nanoseconds > 0 &&
+         (!have_previous_stamp ||
+          stamp_nanoseconds > previous_stamp_nanoseconds);
+}
+
+inline bool shouldPublishImu(uint32_t updates, bool have_orientation) {
+  return have_orientation && (updates & kImuUpdate) != 0;
+}
 
 // Packet 39 is the live orientation source used before heading initialization.
 inline bool isRosDriverPacketId(int64_t packet_id) {
@@ -120,8 +153,9 @@ inline int64_t packet20StampNanoseconds(uint32_t unix_time_seconds,
 }
 
 inline int64_t monotonicStampNanoseconds(int64_t candidate, int64_t previous) {
-  if (candidate > 0 && previous > 0 && candidate <= previous) {
-    return previous + 1;
+  if (previous > 0 && candidate <= previous) {
+    return previous == std::numeric_limits<int64_t>::max() ? previous
+                                                           : previous + 1;
   }
   return candidate;
 }
