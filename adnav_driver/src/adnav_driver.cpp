@@ -2739,6 +2739,11 @@ void Driver::bodyAccelRosDecoder(an_packet_t* an_packet) {
   body_acceleration_msg_.body_acceleration.y = packet.acceleration[1];
   body_acceleration_msg_.body_acceleration.z = packet.acceleration[2];
   body_acceleration_msg_.g_force = packet.g_force;
+  stampImuMessage(stamp);
+  imu_msg_.linear_acceleration.x = packet.acceleration[0];
+  imu_msg_.linear_acceleration.y = -packet.acceleration[1];
+  imu_msg_.linear_acceleration.z = -packet.acceleration[2];
+  imu_msg_.linear_acceleration_covariance.fill(-1.0);
   markUpdate(kPacket38Update);
 }
 

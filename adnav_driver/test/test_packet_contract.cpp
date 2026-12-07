@@ -96,6 +96,13 @@ TEST(WheelSample, RejectsInvalidSpeedAndTimestamps) {
   EXPECT_TRUE(isValidWheelSample(1.0, previous_stamp, 0, false));
 }
 
+TEST(PublicationUpdates, ImuPublishesForAccelerationWithValidOrientation) {
+  EXPECT_FALSE(shouldPublishImu(kPacket38Update, false));
+  EXPECT_TRUE(shouldPublishImu(kPacket38Update, true));
+  EXPECT_TRUE(shouldPublishImu(
+      kPacket38Update | kPacket39Update | kPacket42Update, true));
+}
+
 TEST(PublicationUpdates, ImuPublishesOnceForEitherOrBothDataSources) {
   EXPECT_FALSE(shouldPublishImu(kPacket39Update, false));
   EXPECT_TRUE(shouldPublishImu(kPacket39Update, true));
