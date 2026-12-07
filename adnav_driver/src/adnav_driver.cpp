@@ -2515,11 +2515,11 @@ void Driver::rawSensorsRosDecoder(an_packet_t* an_packet) {
   imu_raw_msg_.angular_velocity_covariance.fill(-1.0);
   imu_raw_msg_.linear_acceleration_covariance.fill(-1.0);
   imu_raw_msg_.linear_acceleration.x = packet.accelerometers[0];
-  imu_raw_msg_.linear_acceleration.y = -packet.accelerometers[1];
-  imu_raw_msg_.linear_acceleration.z = -packet.accelerometers[2];
+  imu_raw_msg_.linear_acceleration.y = packet.accelerometers[1];
+  imu_raw_msg_.linear_acceleration.z = packet.accelerometers[2];
   imu_raw_msg_.angular_velocity.x = packet.gyroscopes[0];
-  imu_raw_msg_.angular_velocity.y = -packet.gyroscopes[1];
-  imu_raw_msg_.angular_velocity.z = -packet.gyroscopes[2];
+  imu_raw_msg_.angular_velocity.y = packet.gyroscopes[1];
+  imu_raw_msg_.angular_velocity.z = packet.gyroscopes[2];
 
   stampHeader(baro_msg_.header, stamp);
   baro_msg_.fluid_pressure = packet.pressure;
@@ -2741,8 +2741,8 @@ void Driver::bodyAccelRosDecoder(an_packet_t* an_packet) {
   body_acceleration_msg_.g_force = packet.g_force;
   stampImuMessage(stamp);
   imu_msg_.linear_acceleration.x = packet.acceleration[0];
-  imu_msg_.linear_acceleration.y = -packet.acceleration[1];
-  imu_msg_.linear_acceleration.z = -packet.acceleration[2];
+  imu_msg_.linear_acceleration.y = packet.acceleration[1];
+  imu_msg_.linear_acceleration.z = packet.acceleration[2];
   imu_msg_.linear_acceleration_covariance.fill(-1.0);
   markUpdate(kPacket38Update);
 }
@@ -2767,10 +2767,8 @@ void Driver::eulerOrientationRosDecoder(an_packet_t* an_packet) {
   euler_orientation_msg_.orientation.pitch = packet.orientation[1];
   euler_orientation_msg_.orientation.heading = packet.orientation[2];
 
-  // ANPP orientation is FRD/NED (pitch positive nose up, heading clockwise from north); ROS is FLU/ENU, where pitch is
-  // positive nose down. Negating pitch matches the FRD to FLU gyro and accelerometer conversion done for packet 28.
-  orientation_.setRPY(packet.orientation[0], -packet.orientation[1],
-                      M_PI / 2.0 - packet.orientation[2]);
+  orientation_.setRPY(packet.orientation[0], packet.orientation[1],
+                      packet.orientation[2]);
   if (!std::isfinite(orientation_.x()) || !std::isfinite(orientation_.y()) ||
       !std::isfinite(orientation_.z()) || !std::isfinite(orientation_.w()) ||
       orientation_.length2() <= 1.0e-12) {
@@ -2820,8 +2818,8 @@ void Driver::angularVelRosDecoder(an_packet_t* an_packet) {
   angular_velocity_msg_.angular_velocity.z = packet.angular_velocity[2];
   stampImuMessage(stamp);
   imu_msg_.angular_velocity.x = packet.angular_velocity[0];
-  imu_msg_.angular_velocity.y = -packet.angular_velocity[1];
-  imu_msg_.angular_velocity.z = -packet.angular_velocity[2];
+  imu_msg_.angular_velocity.y = packet.angular_velocity[1];
+  imu_msg_.angular_velocity.z = packet.angular_velocity[2];
   markUpdate(kPacket42Update);
 }
 
