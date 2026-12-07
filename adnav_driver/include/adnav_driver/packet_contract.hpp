@@ -42,7 +42,8 @@ constexpr uint32_t kPacket40Update = 1u << 12;
 constexpr uint32_t kPacket42Update = 1u << 13;
 constexpr uint32_t kPacket43Update = 1u << 14;
 constexpr uint32_t kPacket51Update = 1u << 15;
-constexpr uint32_t kImuUpdate = kPacket39Update | kPacket42Update;
+constexpr uint32_t kImuUpdate =
+    kPacket38Update | kPacket39Update | kPacket42Update;
 
 inline bool isValidWheelSample(double speed, int64_t stamp_nanoseconds,
                                int64_t previous_stamp_nanoseconds,

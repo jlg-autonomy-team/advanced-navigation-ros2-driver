@@ -31,8 +31,8 @@ The launch profile names the node `adnav_node` (the C++ node's own default name 
 
 | Interface | Type | QoS / details |
 |---|---|---|
-| `/adnav_node/imu` | `sensor_msgs/msg/Imu` | Keep-last depth 10; device orientation/angular-rate values where decoded, converted to ROS conventions (ENU yaw, pitch positive nose down; the raw ANPP angles stay in `euler_orientation`); uses the latest packet-20-derived timestamp, with receipt time before packet 20; covariance `-1` marks unavailable estimates. |
-| `/adnav_node/imu_raw` | `sensor_msgs/msg/Imu` | Keep-last depth 10; raw-sensor packet values. |
+| `/adnav_node/imu` | `sensor_msgs/msg/Imu` | Keep-last depth 10; native NED/FRD packet-39 attitude, packet-42 angular velocity, and packet-38 linear acceleration. Uses the latest packet-20-derived timestamp, with receipt time before packet 20; acceleration covariance remains unavailable (`-1`), not zero uncertainty. |
+| `/adnav_node/imu_raw` | `sensor_msgs/msg/Imu` | Keep-last depth 10; native FRD packet-28 accelerometer and gyro values. |
 | `/adnav_node/nav_sat_fix` | `sensor_msgs/msg/NavSatFix` | Keep-last depth 10; packet 20 navigation solution. |
 | `/adnav_node/magnetic_field` | `sensor_msgs/msg/MagneticField` | Keep-last depth 10; raw-sensors packet. |
 | `/adnav_node/barometric_pressure` | `sensor_msgs/msg/FluidPressure` | Keep-last depth 10. |
@@ -59,6 +59,13 @@ The launch profile names the node `adnav_node` (the C++ node's own default name 
 | `/adnav_node/ntrip` | `adnav_interfaces/srv/Ntrip` | Service QoS: default service profile. Credentials are request fields, not launch YAML defaults. |
 | `odometry/wheel` | `nav_msgs/msg/Odometry` | Subscription; forwarded as an external odometer packet unless disabled. |
 | Local odometry topic | `nav_msgs/msg/Odometry` | Optional subscription; forwarded as external body velocity when configured. |
+
+IMU vectors use native forward-right-down (FRD) axes, and attitude maps that body
+into north-east-down (NED). The packet-39 attitude copied into `pose` is native too.
+These messages deliberately retain the configured frame label even though their
+axes are not ROS FLU/ENU. Do not feed them directly to ROS IMU consumers or add a
+pi-roll correction in the URDF. `atlas_ins_odom_bridge` owns the frame conversion
+and message combination; use its `ins/imu` or corrected `ins/imu_raw` outputs.
 
 The node also provides standard ROS 2 parameter services. `read_us`, `publish_us`, `packet_request`, and `packet_timer_period` have update callbacks. The wheel topic is read at startup; changing it later does not change the subscription. The local velocity aiding parameters are read-only after startup. Defaults below come from the node declaration; the checked-in launch YAML overrides several.
 
