@@ -33,6 +33,7 @@ The launch profile names the node `adnav_node` (the C++ node's own default name 
 |---|---|---|
 | `/adnav_node/imu` | `sensor_msgs/msg/Imu` | Keep-last depth 10; native NED/FRD packet-39 attitude, packet-42 angular velocity, and packet-38 linear acceleration. Uses the latest packet-20-derived timestamp, with receipt time before packet 20; acceleration covariance remains unavailable (`-1`), not zero uncertainty. |
 | `/adnav_node/imu_raw` | `sensor_msgs/msg/Imu` | Keep-last depth 10; native FRD packet-28 accelerometer and gyro values. |
+| `/adnav_node/raw_gnss` | `adnav_interfaces/msg/RawGnss` | Keep-last depth 10; packet 29 native GNSS data and status flags. The header uses receipt time; device time is supplied separately and is valid only when `time_valid` is true. Tilt and heading are valid only when their corresponding flags are set. Antenna and receiver fault bits depend on the receiver model. Position and velocity are not corrected for antenna offsets. See the [packet specification](https://docs.advancednavigation.com/certus-mini/ANPP/RawGNSSPacket.htm) for units and flags. |
 | `/adnav_node/nav_sat_fix` | `sensor_msgs/msg/NavSatFix` | Keep-last depth 10; packet 20 navigation solution. |
 | `/adnav_node/magnetic_field` | `sensor_msgs/msg/MagneticField` | Keep-last depth 10; raw-sensors packet. |
 | `/adnav_node/barometric_pressure` | `sensor_msgs/msg/FluidPressure` | Keep-last depth 10. |

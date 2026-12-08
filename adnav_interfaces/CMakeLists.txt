@@ -14,11 +14,13 @@ find_package(builtin_interfaces REQUIRED)
 
 # Declare message and service files from an-ros-common
 file(GLOB msg_files CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} "../an-ros-common/msg/*.msg")
+file(GLOB local_msg_files CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} "msg/*.msg")
 file(GLOB srv_files CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} "../an-ros-common/srv/*.srv")
 
 # Build the message interfaces
 rosidl_generate_interfaces(${PROJECT_NAME}
   ${msg_files}
+  ${local_msg_files}
   ${srv_files}
   DEPENDENCIES std_msgs geometry_msgs builtin_interfaces # Packages that above messages depend on
 )

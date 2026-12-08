@@ -42,6 +42,7 @@ constexpr uint32_t kPacket40Update = 1u << 12;
 constexpr uint32_t kPacket42Update = 1u << 13;
 constexpr uint32_t kPacket43Update = 1u << 14;
 constexpr uint32_t kPacket51Update = 1u << 15;
+constexpr uint32_t kPacket29Update = 1u << 16;
 constexpr uint32_t kImuUpdate =
     kPacket38Update | kPacket39Update | kPacket42Update;
 
@@ -68,6 +69,7 @@ inline bool isRosDriverPacketId(int64_t packet_id) {
   case packet_id_quaternion_orientation_standard_deviation:
   case packet_id_euler_orientation_standard_deviation:
   case packet_id_raw_sensors:
+  case packet_id_raw_gnss:
   case packet_id_status:
   case packet_id_position_standard_deviation:
   case packet_id_velocity_standard_deviation:
@@ -102,6 +104,8 @@ inline uint32_t rosDriverPendingUpdateForPacket(int64_t packet_id) {
     return kPacket27Update;
   case packet_id_raw_sensors:
     return kPacket28Update;
+  case packet_id_raw_gnss:
+    return kPacket29Update;
   case packet_id_ecef_position:
     return kPacket33Update;
   case packet_id_ned_velocity:

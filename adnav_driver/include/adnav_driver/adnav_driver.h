@@ -70,6 +70,7 @@
 #include <adnav_interfaces/msg/position_std_dev.hpp>
 #include <adnav_interfaces/msg/quaternion_orientation.hpp>
 #include <adnav_interfaces/msg/quaternion_std_dev.hpp>
+#include <adnav_interfaces/msg/raw_gnss.hpp>
 #include <adnav_interfaces/msg/status_packet.hpp>
 #include <adnav_interfaces/msg/system_status.hpp>
 #include <adnav_interfaces/msg/velocity_std_dev.hpp>
@@ -217,6 +218,7 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     adnav_interfaces::msg::SystemStatus system_status_msg_;
     adnav_interfaces::msg::FilterStatus filter_status_msg_;
     adnav_interfaces::msg::StatusPacket status_packet_msg_;
+    adnav_interfaces::msg::RawGnss raw_gnss_msg_;
 
     // ADV-153 Phase 3: lightweight per-packet raw messages.
     adnav_interfaces::msg::PositionStdDev          position_std_dev_msg_;
@@ -251,6 +253,8 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
         filter_status_pub_;
     rclcpp::Publisher<adnav_interfaces::msg::StatusPacket>::SharedPtr
         status_pub_;
+    rclcpp::Publisher<adnav_interfaces::msg::RawGnss>::SharedPtr
+        raw_gnss_pub_;
 
     // ADV-153 Phase 3: lightweight per-packet raw topic publishers
     rclcpp::Publisher<adnav_interfaces::msg::PositionStdDev>::SharedPtr        position_std_dev_pub_;
@@ -434,6 +438,7 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     void systemStateRosDecoder(an_packet_t* an_packet);
     void quartOrientSDRosDriver(an_packet_t* an_packet);
     void rawSensorsRosDecoder(an_packet_t* an_packet);
+    void rawGnssRosDecoder(an_packet_t* an_packet);
 
     // ADV-153 Phase 3: decoders for packets 23/24/25/26/27/35/38/39/40/42/43
     void statusRosDecoder(an_packet_t* an_packet);

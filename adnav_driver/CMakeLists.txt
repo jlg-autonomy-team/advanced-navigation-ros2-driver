@@ -90,6 +90,10 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_packet_contract test/test_packet_contract.cpp)
   target_include_directories(test_packet_contract PRIVATE include ../an-ros-common/include)
+  ament_add_gtest(test_raw_gnss test/test_raw_gnss.cpp)
+  target_include_directories(test_raw_gnss PRIVATE include ../an-ros-common/include)
+  target_link_libraries(test_raw_gnss ${PROJECT_NAME}_lib)
+  ament_target_dependencies(test_raw_gnss adnav_interfaces)
   ament_add_gtest(test_packet_stream
     test/test_packet_stream.cpp
     ../an-ros-common/src/an_packet_protocol.c

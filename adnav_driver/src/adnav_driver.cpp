@@ -27,6 +27,7 @@
  */
 
 #include "adnav_driver.h"
+#include "raw_gnss.hpp"
 
 #include <limits>
 #include <tf2/LinearMath/Matrix3x3.h>
@@ -246,6 +247,7 @@ void Driver::createPublishers() {
 	// Creating the ROS2 Publishers
 	imu_pub_ = this->create_publisher<sensor_msgs::msg::Imu>(std::string(node_name_ + "/imu"), 10);
 	imu_raw_pub_ = this->create_publisher<sensor_msgs::msg::Imu>(std::string(node_name_ + "/imu_raw"), 10);
+	raw_gnss_pub_ = this->create_publisher<adnav_interfaces::msg::RawGnss>(std::string(node_name_ + "/raw_gnss"), 10);
 	nav_sat_fix_pub_ = this->create_publisher<sensor_msgs::msg::NavSatFix>(std::string(node_name_ + "/nav_sat_fix"), 10);
 	magnetic_field_pub_ = this->create_publisher<sensor_msgs::msg::MagneticField>(std::string(node_name_ + "/magnetic_field"), 10);
 	barometric_pressure_pub_ = this->create_publisher<sensor_msgs::msg::FluidPressure>(std::string(node_name_ + "/barometric_pressure"), 10);
@@ -1143,6 +1145,9 @@ void Driver::publishTimerCallback() {
           magnetic_field_pub_->publish(mag_field_msg_);
           barometric_pressure_pub_->publish(baro_msg_);
           temperature_pub_->publish(temp_msg_);
+        }
+        if (updates & kPacket29Update) {
+          raw_gnss_pub_->publish(raw_gnss_msg_);
         }
         if (updates & kPacket33Update) {
           if (have_ecef_position_) {
@@ -2230,6 +2235,9 @@ void Driver::decodePackets(an_decoder_t &an_decoder, const int &bytes) {
 			case packet_id_raw_sensors: rawSensorsRosDecoder(an_packet);
 				break;
 
+			case packet_id_raw_gnss: rawGnssRosDecoder(an_packet);
+				break;
+
 			// ADV-153 Phase 3: lightweight per-packet raw topics
 			case packet_id_status: statusRosDecoder(an_packet);
 				break;
@@ -2529,6 +2537,19 @@ void Driver::rawSensorsRosDecoder(an_packet_t* an_packet) {
     stampImuMessage(stamp);
   }
   markUpdate(kPacket28Update);
+}
+
+void Driver::rawGnssRosDecoder(an_packet_t* an_packet) {
+  adnav_interfaces::msg::RawGnss message;
+  if (!decodeRawGnss(an_packet, message)) {
+    return;
+  }
+  const auto stamp = receiptTime();
+  std::unique_lock<std::mutex> lock(messages_mutex_);
+  stampHeader(message.header, stamp);
+  setAnppHeader(message.anpp_header, an_packet);
+  raw_gnss_msg_ = message;
+  markUpdate(kPacket29Update);
 }
 
 void Driver::statusRosDecoder(an_packet_t* an_packet) {

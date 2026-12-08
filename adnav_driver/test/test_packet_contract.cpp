@@ -19,6 +19,12 @@ TEST(PacketDefinition, EcefPacketIsHandledByTheDecoder) {
             kPacket33Update);
 }
 
+TEST(PacketDefinition, RawGnssRequestIsAcceptedAndHasItsOwnUpdate) {
+  EXPECT_TRUE(isRosDriverPacketRequest({20, 4, 28, 4, 29, 4, 39, 4}, 1, 65535));
+  EXPECT_EQ(rosDriverPendingUpdateForPacket(packet_id_raw_gnss), kPacket29Update);
+  EXPECT_EQ(kPacket29Update & (kPacket28Update | kImuUpdate), 0u);
+}
+
 TEST(PacketDefinition, UnknownPacketIsNotAccepted) {
   EXPECT_FALSE(isRosDriverPacketId(179));
   EXPECT_EQ(rosDriverPendingUpdateForPacket(179), 0u);
