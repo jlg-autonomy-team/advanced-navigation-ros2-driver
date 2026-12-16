@@ -1742,11 +1742,15 @@ void Driver::NtripReceiveFunction(const char* buffer, int size) {
 		buffer_idx += 255;
 	}
 
-	// Send the final partially filled packet
-	rtcm_corrections_packet.packet_data = (uint8_t*)(&buffer[buffer_idx]);
-	an_packet = encode_rtcm_corrections_packet(&rtcm_corrections_packet, size_of_last_packet);
-	RCLCPP_DEBUG(this->get_logger(), "Sending RTCM Corrections Packet with %d bytes", an_packet->length);
-	encodeAndSend(an_packet);
+	// Send the final partially filled packet only when data remains. An exact multiple
+	// of 255 bytes was already sent above; emitting a zero-length packet can confuse the
+	// device's RTCM input.
+	if (size_of_last_packet > 0) {
+		rtcm_corrections_packet.packet_data = (uint8_t*)(&buffer[buffer_idx]);
+		an_packet = encode_rtcm_corrections_packet(&rtcm_corrections_packet, size_of_last_packet);
+		RCLCPP_DEBUG(this->get_logger(), "Sending RTCM Corrections Packet with %d bytes", an_packet->length);
+		encodeAndSend(an_packet);
+	}
 
 	ss << std::endl << std::endl;
 	RCLCPP_DEBUG(this->get_logger(), "%s", ss.str().c_str());
