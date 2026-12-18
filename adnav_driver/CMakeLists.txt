@@ -30,6 +30,7 @@ find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(tf2 REQUIRED)
+find_package(tf2_ros REQUIRED)
 find_package(adnav_interfaces REQUIRED)
 
 # Build
@@ -54,6 +55,7 @@ set(DEPENDENCIES
   "geometry_msgs"
   "nav_msgs"
   "tf2"
+  "tf2_ros"
   "adnav_interfaces"
 )
 
@@ -89,6 +91,11 @@ if(BUILD_TESTING)
   ament_add_gtest(test_packet_contract test/test_packet_contract.cpp)
   target_include_directories(test_packet_contract PRIVATE include ../an-ros-common/include)
   ament_target_dependencies(test_packet_contract tf2)
+  ament_add_gtest(test_packet_stream
+    test/test_packet_stream.cpp
+    ../an-ros-common/src/an_packet_protocol.c
+  )
+  target_include_directories(test_packet_stream PRIVATE ../an-ros-common/include)
 endif()
 
 ament_export_include_directories(include)

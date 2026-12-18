@@ -11,3 +11,4 @@ __pycache__/
 .vs/
 Log_*
 cpplint_*
+AGENTS.md

@@ -4,14 +4,14 @@
 
 ## Purpose and scope
 
-The driver opens the configured serial, TCP client/server, or UDP transport; exchanges and decodes ANPP packets; publishes ROS messages; accepts services for packet configuration, one-shot packet requests, NTRIP and installation alignment; and writes ANPP/RTCM session logs. NTRIP means Networked Transport of RTCM via Internet Protocol; RTCM is the correction-data format. The driver passes correction bytes to the device using ANPP packet 55.
+The driver opens the configured serial, TCP client/server, or UDP transport; exchanges and decodes ANPP packets; publishes ROS messages; accepts services for packet configuration, one-shot packet requests, and NTRIP; and writes ANPP/RTCM session logs. NTRIP means Networked Transport of RTCM via Internet Protocol; RTCM is the correction-data format. The driver passes correction bytes to the device using ANPP packet 55.
 
 **Implemented capabilities**
 
 - Serial, TCP client, TCP server and UDP transport selection through supplied launch profiles.
 - ROS decoding/publication for supported ANPP packet IDs; unsupported IDs are not translated into ROS messages.
 - Device packet period/timer configuration and one-time packet requests.
-- Built-in NTRIP client control and installation-alignment service.
+- Built-in NTRIP client control.
 - ANPP and RTCM logging, with bounded device-information handshake timeout.
 
 **Non-goals / boundaries**
@@ -31,7 +31,7 @@ The launch profile names the node `adnav_node` (the C++ node's own default name 
 
 | Interface | Type | QoS / details |
 |---|---|---|
-| `/adnav_node/imu` | `sensor_msgs/msg/Imu` | Keep-last depth 10; ENU-world orientation and FLU angular velocity for state estimation; covariance `-1` marks unavailable estimates. |
+| `/adnav_node/imu` | `sensor_msgs/msg/Imu` | Keep-last depth 10; ENU-world orientation and FLU angular velocity for state estimation (the raw ANPP angles stay in `euler_orientation`); uses the latest packet-20-derived timestamp, with receipt time before packet 20; covariance `-1` marks unavailable estimates. |
 | `/adnav_node/imu_raw` | `sensor_msgs/msg/Imu` | Keep-last depth 10; packet-28 acceleration/angular velocity converted from device FRD to FLU; orientation/covariance unknown. |
 | `/adnav_node/nav_sat_fix` | `sensor_msgs/msg/NavSatFix` | Keep-last depth 10; packet 20 navigation solution. |
 | `/adnav_node/magnetic_field` | `sensor_msgs/msg/MagneticField` | Keep-last depth 10; raw-sensors packet. |
@@ -57,9 +57,10 @@ The launch profile names the node `adnav_node` (the C++ node's own default name 
 | `/adnav_node/packet_timer_period` | `adnav_interfaces/srv/PacketTimerPeriod` | Service QoS: default service profile. |
 | `/adnav_node/request_packet` | `adnav_interfaces/srv/RequestPackets` | Service QoS: default service profile. |
 | `/adnav_node/ntrip` | `adnav_interfaces/srv/Ntrip` | Service QoS: default service profile. Credentials are request fields, not launch YAML defaults. |
-| `/adnav_node/installation_alignment` | `adnav_interfaces/srv/InstallationAlignment` | Service QoS: default service profile. |
+| `odometry/wheel` | `nav_msgs/msg/Odometry` | Subscription; forwarded as an external odometer packet when `wheel_odom_enabled` is true and the topic is non-empty. |
+| Local odometry topic | `nav_msgs/msg/Odometry` | Optional subscription; forwarded as external body velocity when configured. |
 
-The node also provides standard ROS 2 parameter services. All public parameters are read-only after startup except `read_us`, `publish_us`, `packet_request`, and `packet_timer_period`, which have update callbacks. Defaults below come from the node declaration; the checked-in launch YAML overrides several.
+The node also provides standard ROS 2 parameter services. `read_us`, `publish_us`, `packet_request`, and `packet_timer_period` have update callbacks. The wheel topic is read at startup; changing it later does not change the subscription. The local velocity aiding parameters are read-only after startup. Defaults below come from the node declaration; the checked-in launch YAML overrides several.
 
 The state-estimation `sensor_msgs/msg/Imu` topics use ROS ENU/FLU conventions: Packet 39 is converted to an ENU-world/FLU-body attitude, and Packet 28 acceleration/angular-rate vectors are converted from the device's FRD axes to FLU. Packet-specific diagnostic topics (including `euler_orientation`, `ned_velocity`, and `body_acceleration`) retain their protocol-native conventions; consumers such as `atlas_ins_odom_bridge` perform any required conversion.
 
@@ -75,14 +76,42 @@ The state-estimation `sensor_msgs/msg/Imu` topics use ROS ENU/FLU conventions: P
 | `port` | `0` | IP endpoint port. |
 | `log_path` | `~/.ros/log/` | Path used for driver log files. |
 | `comm_select` | `0` | Transport: 0 serial, 1 TCP client, 2 TCP server, 3 UDP, 4 CAN (not supported by this build). |
+| `wheel_odom_enabled` | `false` | Opt-in switch for forwarding wheel odometry to the INS. |
+| `wheel_odom_topic` | `odometry/wheel` | Wheel-odometry input; an empty string disables forwarding. |
+| `local_velocity_odom_topic` | `""` | Local-odometry input; an empty string disables external body-velocity forwarding. |
+| `local_velocity_sensor_frame` | `imu_link` | Frame whose origin and axes are used for external body velocity. |
+| `local_velocity_maximum_age_s` | `0.2` | Maximum age in seconds from the odometry header stamp to driver receipt. |
+| `local_velocity_minimum_standard_deviation_m_s` | `0.1` | Lower bound in metres per second on the packet's common velocity standard deviation. |
+| `local_velocity_standard_deviation_scale` | `1.0` | Multiplier of the covariance-derived standard deviation; must be at least one. |
+| `dual_antenna_configuration_enabled` | `false` | When true, send a Dual Antenna Configuration packet (ANPP 196) once at startup. |
+| `dual_antenna_automatic_offset_enabled` | `true` | Let the device solve the antenna baseline itself; false uses `dual_antenna_manual_offset`. |
+| `dual_antenna_automatic_offset_orientation` | `primary_front_secondary_rear` | Coarse antenna layout for automatic mode: `primary_front_secondary_rear`, `primary_rear_secondary_front`, `primary_right_secondary_left` or `primary_left_secondary_right`. |
+| `dual_antenna_manual_offset` | `[0.0, 0.0, 0.0]` | Secondary-to-primary antenna offset in metres (device FRD body frame) for manual mode. |
+| `dual_antenna_configuration_permanent` | `true` | Store the dual-antenna configuration in device memory. |
+| `gnss_antenna_offset_configuration_enabled` | `false` | When true, read ANPP 185 at startup and write back only the primary GNSS antenna offset; skipped if the read times out. |
+| `gnss_antenna_offset` | `[0.0, 0.0, 0.0]` | Primary GNSS antenna offset from the IMU in metres (device FRD body frame). |
+| `gnss_antenna_offset_configuration_permanent` | `false` | Store the GNSS antenna offset in device memory. |
 
-The supplied serial YAML sets `publish_us=20000`, `read_us=1000`, `comm_select=0`, `baud_rate=1000000`, `com_port=ttyUSB0`, and packet timer 5000 µs, with its own packet request list. Check the selected YAML before relying on parameter defaults.
+The supplied serial YAML sets `publish_us=33333` (approximately 30 publication callbacks per second), `read_us=5000` (200 read callbacks per second), `comm_select=0`, `baud_rate=1000000`, `com_port=ttyUSB0`, and packet timer 5000 µs, with its own packet request list. Device packet output remains nominally 50 Hz per requested type; publication coalesces pending updates rather than forwarding every sample. Check the selected YAML before relying on parameter defaults.
+
+The receive decoder retains incomplete packets across startup and normal reads.
+The built-in NTRIP receive thread sleeps for 1 ms only when its nonblocking socket
+reports no available data; successful reads and error handling retain their existing paths.
+This backoff can add scheduling-dependent correction delivery delay and is not a hard latency bound.
+
+### Local velocity aiding
+
+The optional subscription sends one [external body velocity packet](https://docs.advancednavigation.com/certus-mini/ANPP/ExtBodyVelocityPacket.htm) per accepted local-odometry sample, alongside the existing wheel-odometer packets. The odometry twist and its covariance are transformed from the message child frame to velocity at the `local_velocity_sensor_frame` origin. Angular velocity is used for this rigid-body origin shift; the packet carries only linear velocity, not an angular-velocity measurement. The packet axes are the configured sensor frame's forward-right-down axes: ROS X is unchanged, and ROS Y and Z are negated.
+
+This assumes the INS external body-velocity position and orientation offsets are zero and its body axes correspond to `imu_link` after the ROS-to-device axis conversion. The device installation alignment and physical mounting must be consistent with that assumption; this driver neither reads nor changes the persisted external-data offsets (the optional `gnss_antenna_offset_configuration_enabled` startup write preserves them). Packet 47 has no sample timestamp or delay field, so the age limit rejects old samples but does not compensate transport delay. Missing transforms, invalid or non-positive-definite covariance, future, stale, repeated and out-of-order samples are rejected with throttled warnings. Restart the driver after a backward clock jump.
+
+The packet uses one common standard deviation, conservatively bounded from the transformed covariance and subject to the configured minimum and scale. The local estimate and INS can share wheel and raw IMU inputs, so their errors are correlated; the minimum and scale are not a guarantee of statistical independence. Confirm the device reports that both aiding sources are received and used before relying on this input. Set `local_velocity_odom_topic` to an empty string at startup to disable this path without disabling wheel odometry.
 
 ## Prerequisites
 
 - ROS 2 Jazzy on Ubuntu 24.04 and a C++ build toolchain (`colcon`, CMake, and the ROS 2 development packages).
-- `adnav_driver/package.xml` dependencies: `rclcpp`, `std_msgs`, `sensor_msgs`, `geometry_msgs`, `tf2`, `std_srvs`, `adnav_interfaces`; testing uses `ament_lint_common`.
-- Build the sibling `adnav_interfaces` package as part of this submodule. Its generated interfaces use the message/service definitions in the vendored `an-ros-common` checkout.
+- `adnav_driver/package.xml` dependencies include `rclcpp`, `std_msgs`, `sensor_msgs`, `geometry_msgs`, `nav_msgs`, `tf2`, `tf2_ros`, `std_srvs`, and `adnav_interfaces`; testing uses `ament_lint_common` and `ament_cmake_gtest`.
+- Build the sibling `adnav_interfaces` package as part of this submodule. Its generated interfaces use message/service definitions in the vendored `an-ros-common` checkout, including the legacy installation-alignment service type used by `atlas_ins_odom_bridge`; the `adnav_driver` node itself does not expose that service.
 - Device access and a compatible serial/network connection for hardware operation.
 
 ## Build and run
