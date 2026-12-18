@@ -27,8 +27,11 @@
  */
 
 #include "adnav_driver.h"
+#include "orientation_conversion.hpp"
 
+#include <cstddef>
 #include <limits>
+#include <thread>
 #include <tf2/LinearMath/Matrix3x3.h>
 #include <tf2/LinearMath/Vector3.h>
 #include <tf2/exceptions.h>
@@ -306,18 +309,32 @@ void Driver::createPublishers() {
 /**
  * @brief Function to subscribe to wheel odometry and forward it to the device.
  *
- * Set the wheel_odom_topic parameter to an empty string to disable forwarding.
+ * Set wheel_odom_enabled to true to enable forwarding; an empty wheel_odom_topic also disables it.
  */
 void Driver::createSubscriptions() {
+  rcl_interfaces::msg::ParameterDescriptor enable_description;
+  enable_description.description =
+      "When true, forward wheel odometry to the INS as external odometer packets.";
+  this->declare_parameter<bool>("wheel_odom_enabled", false, enable_description);
+  const bool wheel_odom_enabled = this->get_parameter("wheel_odom_enabled").as_bool();
+
   rcl_interfaces::msg::ParameterDescriptor topic_description;
   topic_description.description =
       "Odometry topic forwarded to the INS as external odometer packets. Empty disables.";
   this->declare_parameter<std::string>("wheel_odom_topic", "odometry/wheel", topic_description);
   const std::string topic = this->get_parameter("wheel_odom_topic").as_string();
+
+  // Wheel forwarding is opt-in and independent of the local velocity aiding set up below.
+  const bool forward_wheel_odom = wheel_odom_enabled && !topic.empty();
+  if (!forward_wheel_odom) {
+    RCLCPP_INFO(this->get_logger(),
+                "INS wheel odometry aiding is disabled (wheel_odom_enabled=%s, wheel_odom_topic=\"%s\")",
+                wheel_odom_enabled ? "true" : "false", topic.c_str());
+  }
   // Shares the service group so device writes are serialized with service writes.
   rclcpp::SubscriptionOptions options;
   options.callback_group = service_group_;
-  if (!topic.empty()) {
+  if (forward_wheel_odom) {
     wheel_odom_sub_ = this->create_subscription<nav_msgs::msg::Odometry>(
         topic, 10,
         std::bind(&Driver::wheelOdomCallback, this, std::placeholders::_1),
@@ -615,6 +632,28 @@ void Driver::deviceSetup() {
 	if (sendPacketPeriods(packet_periods, true, true, periods_request)) {
 		pumpAndLogAcknowledge("Packet Periods", periods_request);
 	}
+
+	// ADV-153: Dual Antenna Configuration (ANPP 196) - see dual_antenna_configuration_enabled_'s
+	// declare_parameter comment above for why this is opt-in and startup-only rather than a
+	// runtime service.
+	if (dual_antenna_configuration_enabled_) {
+		AcknowledgeIdentity dual_antenna_request{};
+		if (sendDualAntennaConfiguration(
+				dual_antenna_automatic_offset_enabled_, dual_antenna_automatic_offset_orientation_,
+				dual_antenna_manual_offset_, dual_antenna_configuration_permanent_,
+				dual_antenna_request)) {
+			pumpAndLogAcknowledge("Dual Antenna Configuration", dual_antenna_request);
+		}
+	}
+
+	// ADV-153: when enabled, read Packet 185 and replace only the primary GNSS antenna lever arm.
+	// The device-stored alignment DCM and other offsets remain unchanged.
+	if (gnss_antenna_offset_configuration_enabled_) {
+		AcknowledgeIdentity gnss_offset_request{};
+		if (sendGnssAntennaOffset(gnss_antenna_offset_configuration_permanent_, gnss_offset_request)) {
+			pumpAndLogAcknowledge("GNSS Antenna Offset (Installation Alignment)", gnss_offset_request);
+		}
+	}
 }
 
 /**
@@ -866,6 +905,75 @@ void Driver::setupParams() {
 		packet_timer_period_ = DEFAULT_PACKET_TIMER_PERIOD;
 	}
 
+	// ADV-153: Dual Antenna Configuration (ANPP 196) - describes a fixed physical antenna
+	// mounting, so it's read from YAML params and sent once in deviceSetup(), not exposed as a
+	// runtime service. Disabled by default so single-antenna platforms are unaffected.
+	dual_antenna_configuration_enabled_ =
+		this->declare_parameter<bool>("dual_antenna_configuration_enabled", false);
+	dual_antenna_automatic_offset_enabled_ =
+		this->declare_parameter<bool>("dual_antenna_automatic_offset_enabled", false);
+	// Automatic mode only needs this coarse front/rear/left/right relationship - not exact
+	// antenna separation - so mismatched/unequal baseline distances (e.g. an overhanging front
+	// mount much closer to the unit than the rear mount) are fine; the device solves the exact
+	// baseline vector itself from GNSS over time.
+	const std::string dual_antenna_automatic_offset_orientation_param =
+		this->declare_parameter<std::string>(
+			"dual_antenna_automatic_offset_orientation", "primary_front_secondary_rear");
+	if (dual_antenna_automatic_offset_orientation_param == "primary_front_secondary_rear") {
+		dual_antenna_automatic_offset_orientation_ =
+			dual_antenna_automatic_offset_primary_front_secondary_rear;
+	} else if (dual_antenna_automatic_offset_orientation_param == "primary_rear_secondary_front") {
+		dual_antenna_automatic_offset_orientation_ =
+			dual_antenna_automatic_offset_primary_rear_secondary_front;
+	} else if (dual_antenna_automatic_offset_orientation_param == "primary_right_secondary_left") {
+		dual_antenna_automatic_offset_orientation_ =
+			dual_antenna_automatic_offset_primary_right_secondary_left;
+	} else if (dual_antenna_automatic_offset_orientation_param == "primary_left_secondary_right") {
+		dual_antenna_automatic_offset_orientation_ =
+			dual_antenna_automatic_offset_primary_left_secondary_right;
+	} else {
+		RCLCPP_ERROR(this->get_logger(),
+			"Invalid dual_antenna_automatic_offset_orientation '%s' - must be one of "
+			"primary_front_secondary_rear, primary_rear_secondary_front, "
+			"primary_right_secondary_left, primary_left_secondary_right. Defaulting to "
+			"primary_front_secondary_rear.", dual_antenna_automatic_offset_orientation_param.c_str());
+		dual_antenna_automatic_offset_orientation_ =
+			dual_antenna_automatic_offset_primary_front_secondary_rear;
+	}
+	// Only used when dual_antenna_automatic_offset_enabled is false: the offset from the secondary
+	// antenna to the primary, in metres, in the device's own body frame (FRD, X-forward).
+	const auto dual_antenna_manual_offset_param = this->declare_parameter<std::vector<double>>(
+		"dual_antenna_manual_offset", std::vector<double>{0.0, 0.0, 0.0});
+	if (dual_antenna_manual_offset_param.size() == 3) {
+		dual_antenna_manual_offset_[0] = static_cast<float>(dual_antenna_manual_offset_param[0]);
+		dual_antenna_manual_offset_[1] = static_cast<float>(dual_antenna_manual_offset_param[1]);
+		dual_antenna_manual_offset_[2] = static_cast<float>(dual_antenna_manual_offset_param[2]);
+	} else {
+		RCLCPP_ERROR(this->get_logger(),
+			"Invalid dual_antenna_manual_offset - must have exactly 3 entries [x, y, z] metres. "
+			"Defaulting to [0, 0, 0].");
+	}
+	dual_antenna_configuration_permanent_ =
+		this->declare_parameter<bool>("dual_antenna_configuration_permanent", true);
+
+	// ADV-153: primary GNSS antenna's lever arm offset from the IMU, in metres, in the device's
+	// own body frame (FRD, X-forward). Used only when startup YAML configuration is enabled.
+	const auto gnss_antenna_offset_param = this->declare_parameter<std::vector<double>>(
+		"gnss_antenna_offset", std::vector<double>{0.0, 0.0, 0.0});
+	if (gnss_antenna_offset_param.size() == 3) {
+		gnss_antenna_offset_[0] = static_cast<float>(gnss_antenna_offset_param[0]);
+		gnss_antenna_offset_[1] = static_cast<float>(gnss_antenna_offset_param[1]);
+		gnss_antenna_offset_[2] = static_cast<float>(gnss_antenna_offset_param[2]);
+	} else {
+		RCLCPP_ERROR(this->get_logger(),
+			"Invalid gnss_antenna_offset - must have exactly 3 entries [x, y, z] metres. "
+			"Defaulting to [0, 0, 0].");
+	}
+	gnss_antenna_offset_configuration_enabled_ =
+		this->declare_parameter<bool>("gnss_antenna_offset_configuration_enabled", false);
+	gnss_antenna_offset_configuration_permanent_ =
+		this->declare_parameter<bool>("gnss_antenna_offset_configuration_permanent", false);
+
 	// IP Address - Read only
 	rcl_interfaces::msg::ParameterDescriptor ip_address_description = rcl_interfaces::msg::ParameterDescriptor();
 	ss << 	"IPv4 address to connect to the device on.\n"<<
@@ -1068,8 +1176,7 @@ void Driver::publishTimerCallback() {
           imu_pub_->publish(imu_msg_);
         }
 
-        RCLCPP_DEBUG(this->get_logger(), "Published updates 0x%08x (cycle %d)",
-                     updates, pub_num_++);
+        RCLCPP_DEBUG(this->get_logger(), "Published updates 0x%08x", updates);
 }
 
 /**
@@ -1778,11 +1885,15 @@ void Driver::NtripReceiveFunction(const char* buffer, int size) {
 		buffer_idx += 255;
 	}
 
-	// Send the final partially filled packet
-	rtcm_corrections_packet.packet_data = (uint8_t*)(&buffer[buffer_idx]);
-	an_packet = encode_rtcm_corrections_packet(&rtcm_corrections_packet, size_of_last_packet);
-	RCLCPP_DEBUG(this->get_logger(), "Sending RTCM Corrections Packet with %d bytes", an_packet->length);
-	encodeAndSend(an_packet);
+	// Send the final partially filled packet only when data remains. An exact multiple
+	// of 255 bytes was already sent above; emitting a zero-length packet can confuse the
+	// device's RTCM input.
+	if (size_of_last_packet > 0) {
+		rtcm_corrections_packet.packet_data = (uint8_t*)(&buffer[buffer_idx]);
+		an_packet = encode_rtcm_corrections_packet(&rtcm_corrections_packet, size_of_last_packet);
+		RCLCPP_DEBUG(this->get_logger(), "Sending RTCM Corrections Packet with %d bytes", an_packet->length);
+		encodeAndSend(an_packet);
+	}
 
 	ss << std::endl << std::endl;
 	RCLCPP_DEBUG(this->get_logger(), "%s", ss.str().c_str());
@@ -1989,6 +2100,120 @@ bool Driver::sendPacketPeriods(
 	return encodeAndSend(an_packet, &expected);
 }
 
+/**
+ * @brief Read ANPP 185, replace only the primary GNSS antenna lever arm, and send the complete
+ * packet. Fields not changed here remain as stored on the device.
+ *
+ * @return false if the current packet could not be read (nothing is written, so device-stored
+ * offsets are not overwritten) or the write failed; true once the write is pending acknowledgement.
+ */
+bool Driver::sendGnssAntennaOffset(bool permanent, AcknowledgeIdentity& expected) {
+	installation_alignment_packet_t installation_alignment_packet{};
+	if (!readInstallationAlignmentPacket(installation_alignment_packet)) {
+		RCLCPP_ERROR(this->get_logger(),
+			"Timed out reading Installation Alignment Packet (ANPP 185); skipping the YAML GNSS "
+			"antenna offset write so device-stored offsets are not overwritten.");
+		return false;
+	}
+
+	RCLCPP_INFO(this->get_logger(),
+		"Sending GNSS antenna offset [%f, %f, %f] to device (permanent=%d).",
+		gnss_antenna_offset_[0], gnss_antenna_offset_[1], gnss_antenna_offset_[2], permanent);
+	installation_alignment_packet.permanent = permanent;
+	for (std::size_t axis = 0; axis < gnss_antenna_offset_.size(); ++axis) {
+		installation_alignment_packet.gnss_antenna_offset[axis] = gnss_antenna_offset_[axis];
+	}
+
+	an_packet_t *an_packet = encode_installation_alignment_packet(&installation_alignment_packet);
+	return encodeAndSend(an_packet, &expected);
+}
+
+/**
+ * @brief Request ANPP 185 and wait for the device's reply by pumping the shared receive decoder.
+ *
+ * Only valid during startup, before the executor spins the read timer, so nothing else is
+ * consuming the communicator.
+ */
+bool Driver::readInstallationAlignmentPacket(installation_alignment_packet_t &packet) {
+	{
+		std::lock_guard<std::mutex> lock(installation_alignment_mutex_);
+		installation_alignment_received_ = false;
+	}
+
+	if (!encodeAndSend(encode_request_packet(packet_id_installation_alignment))) {
+		return false;
+	}
+
+	auto &an_decoder = receive_decoder_;
+	const auto deadline = std::chrono::steady_clock::now() +
+		std::chrono::seconds(DEFAULT_TIMEOUT);
+
+	while (std::chrono::steady_clock::now() < deadline) {
+		const int bytes_received = communicator_->read(
+			an_decoder_pointer(&an_decoder), an_decoder_size(&an_decoder));
+		if (bytes_received > 0) {
+			decodePackets(an_decoder, bytes_received);
+		}
+
+		{
+			std::lock_guard<std::mutex> lock(installation_alignment_mutex_);
+			if (installation_alignment_received_) {
+				packet = installation_alignment_packet_;
+				return true;
+			}
+		}
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	return false;
+}
+
+/**
+ * @brief Function to send a Dual Antenna Configuration Packet (ANPP 196) to the device.
+ *
+ * ADV-153: describes the fixed, physical mounting relationship between the primary and secondary
+ * GNSS antennas so the device can resolve heading from their baseline (independent of RTK). In
+ * automatic mode, only the coarse front/rear/left/right relationship is needed - the device
+ * solves the exact baseline vector itself from GNSS over time, so mismatched/unequal antenna
+ * separation distances (e.g. one overhanging mount much closer to the unit than the other) don't
+ * need to be measured or match. Manual mode instead requires precisely measuring the offset by
+ * hand.
+ *
+ * @param automatic_offset_enabled True to let the device solve the baseline itself (only
+ * automatic_offset_orientation is used); false to use the precise manual_offset vector instead.
+ * @param automatic_offset_orientation One of dual_antenna_automatic_offset_orientation_e - only
+ * used when automatic_offset_enabled is true.
+ * @param manual_offset Offset from the secondary to the primary antenna in metres, in the
+ * device's own body frame (FRD, X-forward) - only used when automatic_offset_enabled is false.
+ * @param permanent Boolean value for overwriting configuration memory.
+ * @param expected Receives the identity of the Acknowledge Packet to wait for.
+ * @return true if the packet was written to the device.
+ */
+bool Driver::sendDualAntennaConfiguration(
+    bool automatic_offset_enabled, uint8_t automatic_offset_orientation,
+    const std::array<float, 3>& manual_offset, bool permanent,
+    AcknowledgeIdentity& expected) {
+	RCLCPP_INFO(this->get_logger(),
+		"Sending Dual Antenna Configuration Request to device (automatic_offset_enabled=%d, "
+		"automatic_offset_orientation=%d, manual_offset=[%f, %f, %f], permanent=%d).",
+		automatic_offset_enabled, automatic_offset_orientation,
+		manual_offset[0], manual_offset[1], manual_offset[2], permanent);
+
+	dual_antenna_configuration_packet_t dual_antenna_configuration_packet;
+	an_packet_t *an_packet;
+
+	memset(&dual_antenna_configuration_packet, 0, sizeof(dual_antenna_configuration_packet));
+	dual_antenna_configuration_packet.permanent = permanent;
+	dual_antenna_configuration_packet.options.b.automatic_offset_enabled = automatic_offset_enabled;
+	dual_antenna_configuration_packet.automatic_offset_orientation = automatic_offset_orientation;
+	dual_antenna_configuration_packet.manual_offset[0] = manual_offset[0];
+	dual_antenna_configuration_packet.manual_offset[1] = manual_offset[1];
+	dual_antenna_configuration_packet.manual_offset[2] = manual_offset[2];
+
+	an_packet = encode_dual_antenna_configuration_packet(&dual_antenna_configuration_packet);
+	return encodeAndSend(an_packet, &expected);
+}
+
 adnav_interfaces::msg::RawAcknowledge Driver::SendPacketPeriods(
     const std::vector<adnav_interfaces::msg::PacketPeriod>& periods,
     bool clear_existing, bool permanent) {
@@ -2024,91 +2249,82 @@ void Driver::decodePackets(an_decoder_t &an_decoder, const int &bytes) {
 		 {
 			RCLCPP_DEBUG(this->get_logger(), "ID: %d", an_packet->id);
 
-			switch (an_packet->id)
-			 {
-			case packet_id_device_information: deviceInfoDecoder(an_packet);
+			switch (an_packet->id) {
+			case packet_id_device_information:
+				deviceInfoDecoder(an_packet);
 				break;
-
-			case packet_id_acknowledge: acknowledgeDecoder(an_packet);
+			case packet_id_acknowledge:
+				acknowledgeDecoder(an_packet);
 				break;
-
-			case packet_id_system_state: systemStateRosDecoder(an_packet);
+			case packet_id_installation_alignment:
+				installationAlignmentDecoder(an_packet);
 				break;
-
-			case packet_id_quaternion_orientation_standard_deviation: quartOrientSDRosDriver(an_packet);
+			case packet_id_system_state:
+				systemStateRosDecoder(an_packet);
 				break;
-
-			case packet_id_euler_orientation_standard_deviation: eulerStdDevRosDecoder(an_packet);
+			case packet_id_quaternion_orientation_standard_deviation:
+				quartOrientSDRosDriver(an_packet);
 				break;
-
-			case packet_id_raw_sensors: rawSensorsRosDecoder(an_packet);
+			case packet_id_euler_orientation_standard_deviation:
+				eulerStdDevRosDecoder(an_packet);
 				break;
-
-			// ADV-153 Phase 3: lightweight per-packet raw topics
-			case packet_id_status: statusRosDecoder(an_packet);
+			case packet_id_raw_sensors:
+				rawSensorsRosDecoder(an_packet);
 				break;
-
-			case packet_id_position_standard_deviation: positionStdDevRosDecoder(an_packet);
+			case packet_id_raw_gnss:
+				rawGnssDecoder(an_packet);
 				break;
-
-			case packet_id_velocity_standard_deviation: velocityStdDevRosDecoder(an_packet);
+			case packet_id_status:
+				statusRosDecoder(an_packet);
 				break;
-
-			case packet_id_odometer_state: odometerStateRosDecoder(an_packet);
+			case packet_id_position_standard_deviation:
+				positionStdDevRosDecoder(an_packet);
 				break;
-
-			case packet_id_ned_velocity: nedVelocityRosDecoder(an_packet);
+			case packet_id_velocity_standard_deviation:
+				velocityStdDevRosDecoder(an_packet);
 				break;
-
-                        case packet_id_ecef_position:
-                          ecefPosRosDecoder(an_packet);
-                          break;
-
-                        case packet_id_body_velocity:
-                          bodyVelocityRosDecoder(an_packet);
-                          break;
-
-                        case packet_id_body_acceleration:
-                          bodyAccelRosDecoder(an_packet);
-                          break;
-
-                        // Packet 39 is the live Euler orientation source used
-                        // by the bridge.  Keep this dispatch explicit: omitting
-                        // it falls through to the unsupported-packet warning.
-                        case packet_id_euler_orientation:
-                          eulerOrientationRosDecoder(an_packet);
-                          break;
-
-                        case packet_id_quaternion_orientation:
-                          quaternionOrientRosDecoder(an_packet);
-                          break;
-
-                        case packet_id_angular_velocity:
-                          angularVelRosDecoder(an_packet);
-                          break;
-
-                        case packet_id_angular_acceleration:
-                          angularAccelRosDecoder(an_packet);
-                          break;
-
-                        default:
-                          if (isRosDriverPacketId(an_packet->id)) {
-                            RCLCPP_ERROR(
-                                this->get_logger(),
-                                "ROS driver packet definition is missing a "
-                                "decoder case for PACKET_ID: %d",
-                                an_packet->id);
-                            break;
-                          }
-                          RCLCPP_DEBUG(this->get_logger(),
-                                       "Ignoring packet not handled by the ROS "
-                                       "driver. PACKET_ID: %d",
-                                       an_packet->id);
-                          break;
-                        }
-                        // Ensure that you free the an_packet when your done
-                        // with it or you will leak memory
-                        an_packet_free(&an_packet);
+			case packet_id_odometer_state:
+				odometerStateRosDecoder(an_packet);
+				break;
+			case packet_id_ned_velocity:
+				nedVelocityRosDecoder(an_packet);
+				break;
+			case packet_id_ecef_position:
+				ecefPosRosDecoder(an_packet);
+				break;
+			case packet_id_body_velocity:
+				bodyVelocityRosDecoder(an_packet);
+				break;
+			case packet_id_body_acceleration:
+				bodyAccelRosDecoder(an_packet);
+				break;
+			case packet_id_euler_orientation:
+				eulerOrientationRosDecoder(an_packet);
+				break;
+			case packet_id_quaternion_orientation:
+				quaternionOrientRosDecoder(an_packet);
+				break;
+			case packet_id_angular_velocity:
+				angularVelRosDecoder(an_packet);
+				break;
+			case packet_id_angular_acceleration:
+				angularAccelRosDecoder(an_packet);
+				break;
+			default:
+				if (isRosDriverPacketId(an_packet->id)) {
+					RCLCPP_ERROR(
+						this->get_logger(),
+						"ROS driver packet definition is missing a decoder case for PACKET_ID: %d",
+						an_packet->id);
+				} else {
+					RCLCPP_DEBUG(
+						this->get_logger(),
+						"Ignoring packet not handled by the ROS driver. PACKET_ID: %d",
+						an_packet->id);
+				}
+				break;
+			}
+			an_packet_free(&an_packet);
 		} // while an_packet != NULL
 	}// if bytes > 0
 }
@@ -2163,6 +2379,20 @@ void Driver::acknowledgeDecoder(an_packet_t* an_packet) {
 	received_acknowledgements_[identity] = acknowledgement;
 	lock.unlock();
 	srv_cv_.notify_all();
+}
+
+void Driver::installationAlignmentDecoder(an_packet_t* an_packet) {
+	installation_alignment_packet_t packet{};
+	if (decode_installation_alignment_packet(&packet, an_packet) != 0) {
+		RCLCPP_WARN(this->get_logger(), "Error decoding Installation Alignment Packet");
+		return;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(installation_alignment_mutex_);
+		installation_alignment_packet_ = packet;
+		installation_alignment_received_ = true;
+	}
 }
 
 /**
@@ -2328,12 +2558,17 @@ void Driver::rawSensorsRosDecoder(an_packet_t* an_packet) {
   imu_raw_msg_.orientation_covariance.fill(-1.0);
   imu_raw_msg_.angular_velocity_covariance.fill(-1.0);
   imu_raw_msg_.linear_acceleration_covariance.fill(-1.0);
-  imu_raw_msg_.linear_acceleration.x = packet.accelerometers[0];
-  imu_raw_msg_.linear_acceleration.y = -packet.accelerometers[1];
-  imu_raw_msg_.linear_acceleration.z = -packet.accelerometers[2];
-  imu_raw_msg_.angular_velocity.x = packet.gyroscopes[0];
-  imu_raw_msg_.angular_velocity.y = -packet.gyroscopes[1];
-  imu_raw_msg_.angular_velocity.z = -packet.gyroscopes[2];
+  // Packet 28 is native FRD; publish the state-estimation IMU vectors in FLU.
+  const auto acceleration_flu = frdToFlu(tf2::Vector3(
+      packet.accelerometers[0], packet.accelerometers[1], packet.accelerometers[2]));
+  const auto angular_velocity_flu = frdToFlu(tf2::Vector3(
+      packet.gyroscopes[0], packet.gyroscopes[1], packet.gyroscopes[2]));
+  imu_raw_msg_.linear_acceleration.x = acceleration_flu.x();
+  imu_raw_msg_.linear_acceleration.y = acceleration_flu.y();
+  imu_raw_msg_.linear_acceleration.z = acceleration_flu.z();
+  imu_raw_msg_.angular_velocity.x = angular_velocity_flu.x();
+  imu_raw_msg_.angular_velocity.y = angular_velocity_flu.y();
+  imu_raw_msg_.angular_velocity.z = angular_velocity_flu.z();
 
   stampHeader(baro_msg_.header, stamp);
   baro_msg_.fluid_pressure = packet.pressure;
@@ -2343,6 +2578,108 @@ void Driver::rawSensorsRosDecoder(an_packet_t* an_packet) {
     stampImuMessage(stamp);
   }
   markUpdate(kPacket28Update);
+}
+
+void Driver::rawGnssDecoder(an_packet_t* an_packet) {
+  raw_gnss_packet_t packet{};
+  if (decode_raw_gnss_packet(&packet, an_packet) != 0) {
+    RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 5000,
+        "Failed to decode ANPP Raw GNSS Packet 29 (length=%u).",
+        static_cast<unsigned int>(an_packet->length));
+    return;
+  }
+
+  const auto fix_type = static_cast<uint8_t>(packet.flags.b.fix_type);
+  const char* fix_type_name = "unknown";
+  switch (fix_type) {
+  case gnss_fix_none:
+    fix_type_name = "no_fix";
+    break;
+  case gnss_fix_2d:
+    fix_type_name = "2D";
+    break;
+  case gnss_fix_3d:
+    fix_type_name = "3D";
+    break;
+  case gnss_fix_sbas:
+    fix_type_name = "SBAS";
+    break;
+  case gnss_fix_differential:
+    fix_type_name = "differential";
+    break;
+  case gnss_fix_omnistar:
+    fix_type_name = "PPP/OmniSTAR";
+    break;
+  case gnss_fix_rtk_float:
+    fix_type_name = "RTK_float";
+    break;
+  case gnss_fix_rtk_fixed:
+    fix_type_name = "RTK_fixed";
+    break;
+  }
+
+  const auto has_status_bit = [&packet](unsigned int bit) {
+    return (packet.flags.r & (1u << bit)) != 0;
+  };
+  const bool antenna1_disconnected = has_status_bit(10);
+  const bool antenna2_disconnected = has_status_bit(11);
+  const bool antenna1_short = has_status_bit(12);
+  const bool antenna2_short = has_status_bit(13);
+  const bool gnss1_failure = has_status_bit(14);
+  const bool gnss2_failure = has_status_bit(15);
+  const bool has_receiver_fault =
+      antenna1_disconnected || antenna2_disconnected || antenna1_short ||
+      antenna2_short || gnss1_failure || gnss2_failure;
+
+  const auto yes_no = [](bool value) { return value ? "yes" : "no"; };
+  RCLCPP_INFO_THROTTLE(
+      this->get_logger(), *this->get_clock(), 1000,
+      "ANPP Packet 29 raw GNSS (receiver point; not lever-arm corrected): "
+      "fix=%s(%u), time=%u.%06u (valid=%s), "
+      "position=(lat=%.8f deg, lon=%.8f deg, height=%.3f m), "
+      "position_std=(lat=%.3f m, lon=%.3f m, height=%.3f m), "
+      "velocity_NED=(N=%.3f, E=%.3f, D=%.3f m/s; valid=%s), "
+      "external_gnss=%s, dual_antenna=(tilt_valid=%s, tilt=%.2f deg +/- "
+      "%.2f deg; heading_valid=%s, heading=%.2f deg +/- %.2f deg; "
+      "floating_ambiguity=%s), antenna1_disconnected=%s, "
+      "antenna2_disconnected=%s, antenna1_short=%s, antenna2_short=%s, "
+      "gnss1_failure=%s, gnss2_failure=%s, raw_status=0x%04X",
+      fix_type_name, static_cast<unsigned int>(fix_type),
+      static_cast<unsigned int>(packet.unix_time_seconds),
+      static_cast<unsigned int>(packet.microseconds),
+      yes_no(packet.flags.b.time_valid),
+      packet.position[0] * RADIANS_TO_DEGREES,
+      packet.position[1] * RADIANS_TO_DEGREES, packet.position[2],
+      packet.position_standard_deviation[0],
+      packet.position_standard_deviation[1],
+      packet.position_standard_deviation[2], packet.velocity[0],
+      packet.velocity[1], packet.velocity[2],
+      yes_no(packet.flags.b.velocity_valid),
+      yes_no(packet.flags.b.external_gnss), yes_no(packet.flags.b.tilt_valid),
+      packet.tilt * RADIANS_TO_DEGREES,
+      packet.tilt_standard_deviation * RADIANS_TO_DEGREES,
+      yes_no(packet.flags.b.heading_valid),
+      packet.heading * RADIANS_TO_DEGREES,
+      packet.heading_standard_deviation * RADIANS_TO_DEGREES,
+      yes_no(has_status_bit(8)), yes_no(antenna1_disconnected),
+      yes_no(antenna2_disconnected), yes_no(antenna1_short),
+      yes_no(antenna2_short), yes_no(gnss1_failure), yes_no(gnss2_failure),
+      static_cast<unsigned int>(packet.flags.r));
+
+  if (fix_type == gnss_fix_none || has_receiver_fault) {
+    RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 5000,
+        "ANPP Packet 29 reports GNSS issue: fix=%s(%u), "
+        "antenna1_disconnected=%s, antenna2_disconnected=%s, "
+        "antenna1_short=%s, antenna2_short=%s, gnss1_failure=%s, "
+        "gnss2_failure=%s. Check antenna 1/2 connections and confirm how "
+        "those ports map to the physical antennas.",
+        fix_type_name, static_cast<unsigned int>(fix_type),
+        yes_no(antenna1_disconnected), yes_no(antenna2_disconnected),
+        yes_no(antenna1_short), yes_no(antenna2_short), yes_no(gnss1_failure),
+        yes_no(gnss2_failure));
+  }
 }
 
 void Driver::statusRosDecoder(an_packet_t* an_packet) {
@@ -2576,10 +2913,9 @@ void Driver::eulerOrientationRosDecoder(an_packet_t* an_packet) {
   euler_orientation_msg_.orientation.pitch = packet.orientation[1];
   euler_orientation_msg_.orientation.heading = packet.orientation[2];
 
-  // ANPP orientation is FRD/NED (pitch positive nose up, heading clockwise from north); ROS is FLU/ENU, where pitch is
-  // positive nose down. Negating pitch matches the FRD to FLU gyro and accelerometer conversion done for packet 28.
-  orientation_.setRPY(packet.orientation[0], -packet.orientation[1],
-                      M_PI / 2.0 - packet.orientation[2]);
+  // ANPP orientation is NED/FRD; ROS state estimation expects ENU/FLU.
+  orientation_ = nedFrdToEnuFlu(packet.orientation[0], packet.orientation[1],
+                                 packet.orientation[2]);
   if (!std::isfinite(orientation_.x()) || !std::isfinite(orientation_.y()) ||
       !std::isfinite(orientation_.z()) || !std::isfinite(orientation_.w()) ||
       orientation_.length2() <= 1.0e-12) {
@@ -2628,9 +2964,12 @@ void Driver::angularVelRosDecoder(an_packet_t* an_packet) {
   angular_velocity_msg_.angular_velocity.y = packet.angular_velocity[1];
   angular_velocity_msg_.angular_velocity.z = packet.angular_velocity[2];
   stampImuMessage(stamp);
-  imu_msg_.angular_velocity.x = packet.angular_velocity[0];
-  imu_msg_.angular_velocity.y = -packet.angular_velocity[1];
-  imu_msg_.angular_velocity.z = -packet.angular_velocity[2];
+  const auto angular_velocity_flu = frdToFlu(tf2::Vector3(
+      packet.angular_velocity[0], packet.angular_velocity[1],
+      packet.angular_velocity[2]));
+  imu_msg_.angular_velocity.x = angular_velocity_flu.x();
+  imu_msg_.angular_velocity.y = angular_velocity_flu.y();
+  imu_msg_.angular_velocity.z = angular_velocity_flu.z();
   markUpdate(kPacket42Update);
 }
 

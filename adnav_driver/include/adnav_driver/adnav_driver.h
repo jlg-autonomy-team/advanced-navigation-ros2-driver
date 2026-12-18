@@ -36,6 +36,7 @@
 
 // C++ System Headers
 #include <algorithm>    // std::max
+#include <array>        // std::array
 #include <chrono>       // Time, std::chrono
 #include <functional>   // std::placeholder
 #include <memory>       // smart pointers
@@ -123,10 +124,10 @@ constexpr const int    DEFAULT_BAUD_RATE = 115200;
 constexpr const int    DEFAULT_TIMER_PERIOD = 20000;
 constexpr const int    DEFAULT_PACKET_TIMER_PERIOD = 10000;
 constexpr const char * DEFAULT_COM_PORT = "ttyUSB0";
-constexpr const int DEFAULT_PACKET_REQUEST[18] = {
-    20, 10, 23, 10, 24, 10, 25, 10, 26, 10, 28, 10, 39, 10, 42, 10, 43, 10};
+constexpr const int DEFAULT_PACKET_REQUEST[16] = {
+    20, 10, 23, 10, 24, 10, 25, 10, 26, 10, 28, 10, 39, 10, 42, 10};
 constexpr const char *DEFAULT_PACKET_REQUEST_STR =
-    "20, 10, 23, 10, 24, 10, 25, 10, 26, 10, 28, 10, 39, 10, 42, 10, 43, 10";
+    "20, 10, 23, 10, 24, 10, 25, 10, 26, 10, 28, 10, 39, 10, 42, 10";
 constexpr const char * DEFAULT_IP_ADDRESS = "0.0.0.0";
 constexpr const bool   DEFAULT_NTRIP_STATE = false;
 constexpr const int    DEFAULT_GPGGA_REPORT_PERIOD = 1;  // Second(s)
@@ -164,9 +165,6 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
  private:
     an_decoder_t receive_decoder_{};
 
-    // Debug variables
-    int pub_num_ = 0, P28_num_ = 0, P20_num_ = 0, P27_num_ = 0, P33_num_ = 0, P0_num_ = 0;
-
     // Defines what communication method to use, refer to adnav_driver_connection_e.
     int communication_state_;
 
@@ -184,6 +182,24 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     // Packet settings;
     std::vector<int64_t> packet_request_;
     int packet_timer_period_;
+
+    // ADV-153: Dual Antenna Configuration (ANPP 196) - sent once at startup from YAML params
+    // (not a runtime service) since it describes a fixed physical antenna mounting, same as
+    // frame_id_. Disabled by default so single-antenna platforms are unaffected.
+    bool dual_antenna_configuration_enabled_ = false;
+    bool dual_antenna_automatic_offset_enabled_ = false;
+    uint8_t dual_antenna_automatic_offset_orientation_ = 0;
+    std::array<float, 3> dual_antenna_manual_offset_ = {0.0f, 0.0f, 0.0f};
+    bool dual_antenna_configuration_permanent_ = true;
+
+    // ADV-153: primary GNSS antenna's lever arm offset from the IMU reference point, in metres,
+    // FRD body frame - written at startup only when enabled. Packet 185 is read-modify-written so
+    // other device-stored alignment and offset fields are preserved.
+    std::array<float, 3> gnss_antenna_offset_ = {0.0f, 0.0f, 0.0f};
+    bool gnss_antenna_offset_configuration_enabled_ = false;
+    // Defaults to non-permanent so YAML offset updates apply for the current session only.
+    // Packet 185 read-modify-write preserves the device's existing alignment DCM and other offsets.
+    bool gnss_antenna_offset_configuration_permanent_ = false;
 
     // Log files.
     std::string log_path_;
@@ -317,6 +333,10 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     // Only access with protection of acknowledge_mutex_.
     std::map<AcknowledgeIdentity, std::string> startup_acknowledgements_awaiting_late_reply_;
 
+    std::mutex installation_alignment_mutex_;
+    installation_alignment_packet_t installation_alignment_packet_{};
+    bool installation_alignment_received_ = false;
+
     // NTRIP Variables
     std::unique_ptr<adnav::ntrip::Client> ntrip_client_;
     ntrip_client_state_t ntrip_state_;
@@ -400,16 +420,29 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     adnav_interfaces::msg::RawAcknowledge SendPacketTimer(int packet_timer_period, bool utc_sync = true , bool permanent = true);
     adnav_interfaces::msg::RawAcknowledge SendPacketPeriods(const std::vector<adnav_interfaces::msg::PacketPeriod>& periods,
         bool clear_existing = true, bool permanent = true);
+    // ADV-153: reads ANPP 185 (startup only, pumping the shared decoder), replaces only the
+    // primary GNSS antenna lever arm, and sends the complete packet so other device-stored
+    // alignment and offset fields are preserved.
+    bool sendGnssAntennaOffset(bool permanent, AcknowledgeIdentity& expected);
+    bool readInstallationAlignmentPacket(installation_alignment_packet_t &packet);
+    // ADV-153: sends a Dual Antenna Configuration Packet (ANPP 196) built from the
+    // dual_antenna_* parameters - see deviceSetup().
+    bool sendDualAntennaConfiguration(
+        bool automatic_offset_enabled, uint8_t automatic_offset_orientation,
+        const std::array<float, 3>& manual_offset, bool permanent,
+        AcknowledgeIdentity& expected);
 
     //~~~~~~ Decoders
     void decodePackets(an_decoder_t &an_decoder, const int &bytes_received);
     void acknowledgeDecoder(an_packet_t* an_packet);
+    void installationAlignmentDecoder(an_packet_t* an_packet);
     void deviceInfoDecoder(an_packet_t* an_packet);
     void systemStateRosDecoder(an_packet_t* an_packet);
     void quartOrientSDRosDriver(an_packet_t* an_packet);
     void rawSensorsRosDecoder(an_packet_t* an_packet);
+    void rawGnssDecoder(an_packet_t* an_packet);
 
-    // ADV-153 Phase 3: decoders for packets 23/24/25/26/27/35/38/39/40/42/43
+    // ADV-153 Phase 3: decoders for packets 23/24/25/26/27/29/35/38/39/40/42/43
     void statusRosDecoder(an_packet_t* an_packet);
     void positionStdDevRosDecoder(an_packet_t* an_packet);
     void velocityStdDevRosDecoder(an_packet_t* an_packet);
