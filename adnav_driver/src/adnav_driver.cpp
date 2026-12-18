@@ -911,7 +911,7 @@ void Driver::setupParams() {
 	dual_antenna_configuration_enabled_ =
 		this->declare_parameter<bool>("dual_antenna_configuration_enabled", false);
 	dual_antenna_automatic_offset_enabled_ =
-		this->declare_parameter<bool>("dual_antenna_automatic_offset_enabled", true);
+		this->declare_parameter<bool>("dual_antenna_automatic_offset_enabled", false);
 	// Automatic mode only needs this coarse front/rear/left/right relationship - not exact
 	// antenna separation - so mismatched/unequal baseline distances (e.g. an overhanging front
 	// mount much closer to the unit than the rear mount) are fine; the device solves the exact

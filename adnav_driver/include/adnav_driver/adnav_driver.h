@@ -187,7 +187,7 @@ class Driver : public rclcpp::Node  // Inheriting gives every "this->" as a poin
     // (not a runtime service) since it describes a fixed physical antenna mounting, same as
     // frame_id_. Disabled by default so single-antenna platforms are unaffected.
     bool dual_antenna_configuration_enabled_ = false;
-    bool dual_antenna_automatic_offset_enabled_ = true;
+    bool dual_antenna_automatic_offset_enabled_ = false;
     uint8_t dual_antenna_automatic_offset_orientation_ = 0;
     std::array<float, 3> dual_antenna_manual_offset_ = {0.0f, 0.0f, 0.0f};
     bool dual_antenna_configuration_permanent_ = true;
